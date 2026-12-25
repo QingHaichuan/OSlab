@@ -1,5 +1,5 @@
 /** @file
- * @brief exp1
+ * @brief exp2
  */
 #include <oslab/framework.h>
 #include <oslab/judge.h>
@@ -25,6 +25,7 @@ static void try_input(uint64_t x)
     oslab_printf("x=%u direct=%u callback=%u calls=%u\n", (unsigned)x, (unsigned)direct, (unsigned)back, calls);
 }
 
+/* 向内核堆借 32 字节 */
 static void try_heap(void)
 {
     uint8_t *p = oslab_heap_alloc(32, 16);   
@@ -39,11 +40,7 @@ static void try_heap(void)
     oslab_printf("low=%u last=%u\n", low, last);
 }
 
-static void show_platform(void)
-{
-    oslab_printf("RAM=[0x%x,0x%x) UART=0x%x Hz=%u\n", (unsigned)OSLAB_RAM_BASE, (unsigned)OSLAB_RAM_END, (unsigned)OSLAB_UART0_BASE, (unsigned)OSLAB_TIMEBASE_FREQUENCY_HZ);
-}
-
+/* SBI + 设一次闹钟*/
 static void try_sbi(void)
 {
     OslabSbiRet v = oslab_sbi_base_get_spec_version();
@@ -64,6 +61,47 @@ static void try_sbi(void)
     }
 }
 
+static void show_platform(void)
+{
+    oslab_printf("RAM=[0x%x,0x%x) UART=0x%x Hz=%u\n", (unsigned)OSLAB_RAM_BASE, (unsigned)OSLAB_RAM_END, (unsigned)OSLAB_UART0_BASE, (unsigned)OSLAB_TIMEBASE_FREQUENCY_HZ);
+}
+
+/* 从内核里读文件 */
+extern unsigned char __ramdisk_start[];
+extern const unsigned char __ramdisk_used_end[];
+
+static void read_version(void)
+{
+    uintptr_t start = (uintptr_t)__ramdisk_start;
+    uintptr_t end = (uintptr_t)__ramdisk_used_end;
+    if (end >= start && end - start > 8)
+        oslab_printf("version byte=%u\n", (unsigned)__ramdisk_start[8]);
+}
+
+/*  */
+static void try_course_input(void)
+{
+    size_t count = oslab_course_input_count();
+    size_t i = 0;
+    while (i < count && oslab_course_input_size(i) == 0) ++i;
+    if (i == count) { oslab_printf("no course input\n"); return; }
+
+    const char *name = oslab_course_input_name(i);
+    size_t n = oslab_course_input_size(i);
+    uint8_t *buf = oslab_heap_alloc(n, 16);
+    if (name == NULL || buf == NULL) { oslab_printf("input alloc failed\n"); return; }
+
+    for (size_t k = 0; k < n; ++k) buf[k] = 0x5a;   /* 先填统一的标记值 */
+    int64_t short_rc = oslab_course_input_copy(name, buf, n - 1);
+    int unchanged = 1;
+    for (size_t k = 0; k < n; ++k)
+        if (buf[k] != 0x5a) unchanged = 0;
+    int64_t full_rc = oslab_course_input_copy(name, buf, n);
+
+    oslab_printf("input=%s size=%u short=%d unchanged=%d copy=%d\n",
+                 name, (unsigned)n, (int)short_rc, unchanged, (int)full_rc);
+    oslab_heap_free(buf);
+}
 
 void oslab_uart_put(uint8_t byte)
 {
@@ -91,6 +129,9 @@ __attribute__((noreturn)) void oslab_main(void)
     try_input(9);
     try_heap();
     try_heap();
+    oslab_printf("heap=%u\n", (unsigned)oslab_heap_usable_bytes());  /* 16777216 */
+    read_version();
+    try_course_input();
     show_platform();
     try_sbi();
 
