@@ -1,5 +1,5 @@
 /** @file
- * @brief exp3
+ * @brief exp4
  */
 #include <oslab/framework.h>
 #include <oslab/judge.h>
@@ -7,6 +7,71 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <pages-c.h>
+
+/* 给内核添加40925页的访问地址 */
+#define PAGE_BYTES UINT64_C(4096)
+#define POOL_FIRST UINT64_C(0x86023000)
+#define POOL_END   UINT64_C(0x90000000)
+#define POOL_PAGES ((POOL_END - POOL_FIRST) / PAGE_BYTES)
+#define KERNEL_OFFSET UINT64_C(0xffffffbf80000000)
+
+static void *kernel_ptr(uint64_t pa)
+{
+    if (pa < POOL_FIRST || pa >= POOL_END || (pa & (PAGE_BYTES - 1))) return NULL;
+    return (void *)(uintptr_t)(pa + KERNEL_OFFSET);
+}
+
+/* 页归属权责 */
+#define PAGE_CALLER 1u
+#define PAGE_TABLE  2u  /* 页表页 */
+_Static_assert(POOL_PAGES == 40925, "page pool size");
+
+typedef struct space { uint64_t root; } Space;
+static uint32_t owners[POOL_PAGES];
+static size_t next_page;
+
+static size_t index_of(uint64_t pa) 
+{ 
+    return (size_t)((pa - POOL_FIRST) / PAGE_BYTES); 
+}
+static uint32_t user_owner(const Space *s)
+{ 
+    return 3u + (uint32_t)(s->root / PAGE_BYTES); 
+}
+static bool physical_owned(uint64_t pa, uint32_t owner)
+{
+    return pa >= POOL_FIRST && pa < POOL_END && (pa & (PAGE_BYTES - 1)) == 0 && owners[index_of(pa)] == owner;
+}
+static int32_t physical_free(uint64_t pa, uint32_t owner)
+{
+    if (!physical_owned(pa, owner)) return -22;
+    next_page = index_of(pa); owners[next_page] = 0; return 0;
+}
+static int32_t physical_alloc(uint32_t owner, uint64_t *out)
+{
+    for (size_t checked = 0; checked < POOL_PAGES; ++checked) {
+        size_t i = next_page;
+        next_page = (next_page + 1) % POOL_PAGES;
+        if (owners[i] != 0) continue;
+        uint64_t pa = POOL_FIRST + i * PAGE_BYTES;
+        owners[i] = owner; memset(kernel_ptr(pa), 0, PAGE_BYTES); *out = pa; return 0;
+    }
+    return -12;
+}
+/* 成功为0，写出一张空闲页的页首物理地址。失败页池耗尽返回-12，保留原值 */
+int32_t oslab_page_alloc(uint64_t *physical)
+{ 
+    return physical == NULL ? -22 : physical_alloc(PAGE_CALLER, physical); 
+}
+/* 成功为0。未对齐、页不归自己或已归还，返回-22 */
+int32_t oslab_page_free(uint64_t physical)
+{ 
+    return physical_free(physical, PAGE_CALLER); 
+}
+
+/* 试跑 */ 
+static inline void teaching_try_pages(void *(*teaching_page_address)(uintptr_t));
 
 struct frame {
     uint64_t x[32];       /* +0，x[n] 在 8*n */
@@ -121,6 +186,11 @@ __attribute__((noreturn)) void oslab_main(void)
 {
     if (timer_exercise() != 0)
         fatal("timer exercise failed");
+    if (teaching_map_pool() != 0)
+        fatal("teaching_map_pool failed: use boot root with SIE=0");
+    teaching_try_pages(kernel_ptr);
+        
+    oslab_judge_lab_4_group_physical_pages_testcase();
     oslab_uart_flush();                    /* 关机前排空串口 */
     (void)oslab_sbi_system_reset(0, 0);    /* 关机 */
 
