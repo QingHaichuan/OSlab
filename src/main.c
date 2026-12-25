@@ -1,106 +1,100 @@
 /** @file
- * @brief exp2
+ * @brief exp3
  */
 #include <oslab/framework.h>
 #include <oslab/judge.h>
 #include <oslab/lab_api.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
 
-typedef uint64_t (*Callback)(uint64_t);
-extern uint64_t oslab_linking_external_add(uint64_t x);
-extern uint64_t oslab_linking_external_callback(uint64_t x, Callback f);
-
-static unsigned calls;    /* 回调次数 */
-
-static uint64_t triple(uint64_t x)
-{
-    ++calls;
-    return x * 3;
+struct frame {
+    uint64_t x[32];       /* +0，x[n] 在 8*n */
+    uint64_t sstatus;     /* +256，第 8 位 SPP：1 来自 S，0 来自 U */
+    uint64_t sepc;        /* +264，返回或继续执行的指令地址 */
+    uint64_t scause;      /* +272，第63位为 1 表示中断，低63位给原因号 */
+    uint64_t stval;       /* +280，原样保存；缺页时通常是故障地址 */
+    uint64_t kernel_sp;   /* +288，从 U 陷入时保存的陷阱栈顶；回 S 时为 0 */
+} __attribute__((aligned(16)));
+/* 检查偏移断言 */
+_Static_assert(offsetof(struct frame, sstatus) == 256, "frame sstatus offset");
+_Static_assert(offsetof(struct frame, sepc) == 264, "frame sepc offset");
+_Static_assert(offsetof(struct frame, scause) == 272, "frame scause offset");
+_Static_assert(offsetof(struct frame, stval) == 280, "frame stval offset");
+_Static_assert(offsetof(struct frame, kernel_sp) == 288, "frame kernel_sp offset");
+_Static_assert(sizeof(struct frame)==304,"trap frame size");
+extern void trap_entry(void);
+void dispatch(struct frame *f);
+static void trap_install(void) 
+{ 
+    __asm__ volatile("csrw stvec, %0\ncsrw sscratch, zero" :: "r"(trap_entry) : "memory"); 
 }
 
-static void try_input(uint64_t x)
+static _Noreturn void fatal(const char *why)
 {
-    calls = 0;                          /* 每次输入重新计数 */
-    uint64_t direct = oslab_linking_external_add(x);
-    uint64_t back = oslab_linking_external_callback(x, triple);
-    oslab_printf("x=%u direct=%u callback=%u calls=%u\n", (unsigned)x, (unsigned)direct, (unsigned)back, calls);
+    oslab_printf("[fatal] %s\n", why); 
+    oslab_uart_flush(); 
+    (void)oslab_sbi_system_reset(0, 0);
+    for (;;) __asm__ volatile("wfi");
+}
+static inline uint64_t read_time(void)
+{
+    uint64_t now; __asm__ volatile("rdtime %0" : "=r"(now)); 
+    return now;
 }
 
-/* 向内核堆借 32 字节 */
-static void try_heap(void)
+/* 记下 scause 和 sepc */
+static void report_trap(const struct frame *f)
 {
-    uint8_t *p = oslab_heap_alloc(32, 16);   
-    if (!p) {
-        oslab_printf("alloc failed\n");
-        return;
+    oslab_printf("[%s trap] scause=0x", (f->sstatus & 0x100) ? "S" : "U");
+    oslab_printf(" sepc=0x");
+    oslab_printf(" stval=0x");
+    oslab_uart_put('\n');
+}
+
+static volatile unsigned ticks;       /* 只有陷阱处理会加它；主循环只读 */
+static void supervisor_clock(void)
+{
+    ticks++;
+    if (ticks < 3) {
+        uint64_t now = read_time();
+        (void)oslab_sbi_time_set_timer(now + UINT64_C(10000));
+    } else {
+        (void)oslab_sbi_time_set_timer(UINT64_MAX);
     }
-    p[31] = 90;                              /* 末字节 */
-    unsigned last = p[31];                   /* 释放前先抄出来 */
-    unsigned low = (unsigned)((uintptr_t)p & 15u);
-    oslab_heap_free(p);                      
-    oslab_printf("low=%u last=%u\n", low, last);
 }
 
-/* SBI + 设一次闹钟*/
-static void try_sbi(void)
+void dispatch(struct frame* f)
 {
-    OslabSbiRet v = oslab_sbi_base_get_spec_version();
-    OslabSbiRet t = oslab_sbi_base_probe_extension(OSLAB_SBI_EID_TIME);
-    OslabSbiRet s = oslab_sbi_base_probe_extension(OSLAB_SBI_EID_SRST);
-    if (!v.error) {
-        oslab_printf("SBI=0x%x\n", (unsigned)v.value);
+    if ((f->sstatus & 0x100) && f->scause == 0x8000000000000005) {
+        supervisor_clock();
+        return ;
     }
-    if (!t.error && !s.error) {
-        oslab_printf("TIME=%d SRST=%d\n", t.value != 0, s.value != 0);
-    }
-    uint64_t now;
-    __asm__ volatile("rdtime %0" : "=r"(now));
-    if (!t.error && t.value && now < UINT64_MAX - 50000) {
-        OslabSbiRet set = oslab_sbi_time_set_timer(now + 50000);
-        OslabSbiRet off = oslab_sbi_time_set_timer(UINT64_MAX);
-        oslab_printf("set=%d cancel=%d\n", (int)set.error, (int)off.error);
-    }
+    report_trap(f);
+    fatal("unexpected trap");   /* 停止这次练习 */
 }
 
-static void show_platform(void)
+static int timer_exercise(void)
 {
-    oslab_printf("RAM=[0x%x,0x%x) UART=0x%x Hz=%u\n", (unsigned)OSLAB_RAM_BASE, (unsigned)OSLAB_RAM_END, (unsigned)OSLAB_UART0_BASE, (unsigned)OSLAB_TIMEBASE_FREQUENCY_HZ);
-}
-
-/* 从内核里读文件 */
-extern unsigned char __ramdisk_start[];
-extern const unsigned char __ramdisk_used_end[];
-
-static void read_version(void)
-{
-    uintptr_t start = (uintptr_t)__ramdisk_start;
-    uintptr_t end = (uintptr_t)__ramdisk_used_end;
-    if (end >= start && end - start > 8)
-        oslab_printf("version byte=%u\n", (unsigned)__ramdisk_start[8]);
-}
-
-/*  */
-static void try_course_input(void)
-{
-    size_t count = oslab_course_input_count();
-    size_t i = 0;
-    while (i < count && oslab_course_input_size(i) == 0) ++i;
-    if (i == count) { oslab_printf("no course input\n"); return; }
-
-    const char *name = oslab_course_input_name(i);
-    size_t n = oslab_course_input_size(i);
-    uint8_t *buf = oslab_heap_alloc(n, 16);
-    if (name == NULL || buf == NULL) { oslab_printf("input alloc failed\n"); return; }
-
-    for (size_t k = 0; k < n; ++k) buf[k] = 0x5a;   /* 先填统一的标记值 */
-    int64_t short_rc = oslab_course_input_copy(name, buf, n - 1);
-    int unchanged = 1;
-    for (size_t k = 0; k < n; ++k)
-        if (buf[k] != 0x5a) unchanged = 0;
-    int64_t full_rc = oslab_course_input_copy(name, buf, n);
-
-    oslab_printf("input=%s size=%u short=%d unchanged=%d copy=%d\n",
-                 name, (unsigned)n, (int)short_rc, unchanged, (int)full_rc);
-    oslab_heap_free(buf);
+    uint64_t saved_status, saved_sie;
+    __asm__ volatile("csrrci %0, sstatus, 2\ncsrr %1, sie" : "=r"(saved_status), "=r"(saved_sie) :: "memory");
+    trap_install();
+    ticks = 0;
+    oslab_printf("ticks=%u\n", (unsigned)ticks);
+    uint64_t start = read_time();
+    OslabSbiRet set = oslab_sbi_time_set_timer(start + UINT64_C(10000));
+    if (set.error != 0) fatal("TIME set failed");
+    /* sie 低5位立即数放不下 32=STIE；先开 sie，最后才开 sstatus.SIE。 */
+    __asm__ volatile("csrw sie, %0\ncsrsi sstatus, 2" :: "r"(UINT64_C(32)) : "memory");
+    while (ticks < 3 && read_time() - start < UINT64_C(10000000)) ; /* 循环体故意不写 ticks++ */
+    __asm__ volatile("csrci sstatus, 2" ::: "memory");
+    OslabSbiRet off = oslab_sbi_time_set_timer(UINT64_MAX);
+    if (off.error != 0) fatal("TIME cancel failed"); /* 中断保持关闭 */
+    __asm__ volatile("csrw sie, %0" :: "r"(saved_sie) : "memory");
+    if (saved_status & 2)
+        __asm__ volatile("csrsi sstatus, 2" ::: "memory");
+    oslab_printf("ticks=%u\n", (unsigned)ticks);
+    return ticks == 3 ? 0 : -1;
 }
 
 void oslab_uart_put(uint8_t byte)
@@ -125,18 +119,8 @@ void oslab_uart_flush(void)
 
 __attribute__((noreturn)) void oslab_main(void)
 {
-    try_input(7);
-    try_input(9);
-    try_heap();
-    try_heap();
-    oslab_printf("heap=%u\n", (unsigned)oslab_heap_usable_bytes());  /* 16777216 */
-    read_version();
-    try_course_input();
-    show_platform();
-    try_sbi();
-
-    oslab_judge_lab_2_testcase();          /* exp2测试 */
-    oslab_printf("Hello,World!\n");        /* 确认回到了调用点 */
+    if (timer_exercise() != 0)
+        fatal("timer exercise failed");
     oslab_uart_flush();                    /* 关机前排空串口 */
     (void)oslab_sbi_system_reset(0, 0);    /* 关机 */
 
