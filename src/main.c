@@ -1,6 +1,6 @@
 /**
  * @file
- * @brief exp3\exp4
+ * @brief exp3\exp4\exp5
  *
  */
 #include <oslab/framework.h>
@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <pages-c.h>
+#include "teaching.h"
 
 /* ============================================================================
  * 实验四 · 阶段 A（步骤 1–2）：页池、归属与物理页分配
@@ -223,8 +224,7 @@ int32_t oslab_space_create(void **space)
     if (rc == 0) *space = s;
     return rc;
 }
-int32_t oslab_space_destroy(void *handle)
-{ return handle == NULL ? -22 : space_destroy((Space *)handle); }
+/* 实验五 · 阶段 C：oslab_space_destroy 改为拒绝销毁任务借出的空间，新定义见下方。 */
 int32_t oslab_space_activate(void *handle)
 {
     Space *s = (Space *)handle;
@@ -440,35 +440,7 @@ static void finish_user(struct frame *f, int64_t result)
     f->kernel_sp = 0;
 }
 
-/* U 态只接受 exit、未知调用、时钟和同步异常；S 态时钟仍由阶段 A 处理。 */
-void dispatch(struct frame *f)
-{
-    if (execution.active && (f->sstatus & 0x100) == 0) {
-        if (f->scause == 8) {               /* U 态 ecall */
-            if (f->x[17] == OSLAB_SYS_EXIT) {
-                uint64_t code = f->x[10];
-                finish_user(f, code <= INT32_MAX ? (int64_t)code : -OSLAB_EINVAL);
-            } else {
-                f->x[10] = (uint64_t)(int64_t)-OSLAB_ENOSYS;
-                f->sepc += 4;               /* 只加一次 4，其它寄存器不动 */
-            }
-            return;
-        }
-        if (f->scause == CLOCK_TICK) {       /* U 态时钟：不计数，取消期限后回原 sepc */
-            if (oslab_sbi_time_set_timer(UINT64_MAX).error != 0)
-                fatal("cancel user clock failed");
-            return;
-        }
-        if ((f->scause >> 63) == 0) {       /* U 态同步故障：结束本次执行 */
-            finish_user(f, -OSLAB_EFAULT);
-            return;
-        }
-    } else if ((f->sstatus & 0x100) && f->scause == CLOCK_TICK) {
-        supervisor_clock();                 /* S 态时钟仍走阶段 A 的 0→3 逻辑 */
-        return;
-    }
-    fatal("unhandled trap");
-}
+/* 实验五 · 阶段 C：替换实验三的 dispatch，加入任务 write=64 / exit=93 分支（实现见下）。 */
 
 /* 步骤 5：检查用户入口与栈，保存内核状态后进入用户态，返回时写 reason/status。 */
 int32_t oslab_space_execute(void *space, uint64_t entry, uint64_t sp,
@@ -514,101 +486,304 @@ void oslab_uart_flush(void)
 }
 
 /* ============================================================================
- * 实验四 · 运行与结果观察（手工演示，不计入判题）
- * A、B 在同一虚拟地址读自己的字母；A 撤销映射后用户态应缺页，
- * B 仍读到 B。演示结束会清理两个空间并把所有临时页还给页池。
+ * 实验五 · 阶段 A（步骤 1–2）：小端读取、溢出检查与 ELF 校验
+ * 只读文件头和程序头表，把各 PT_LOAD 收进 img.loads[]；本阶段不分配任何页。
  * ========================================================================== */
-static const uint32_t ab_code[] = {
-    0x000202b7u,   /* lui  t0, 0x20      → t0 = 0x20000 */
-    0x0002c503u,   /* lbu  a0, 0(t0)     → 读 A 或 B */
-    0x05d00893u,   /* addi a7, zero, 93  → exit */
-    0x00000073u    /* ecall */
-};
-
-/* 代码页先 RWU 写入，再改成 RXU 映回；栈另占 0x30000 的一页。 */
-static void demo_prepare(void *space)
+/* 小端：低地址字节是低位；先扩成无符号的较宽类型再移位，不依赖文件对齐。 */
+static uint16_t read_le16(const uint8_t *p)
 {
-    uint64_t pa;
-    if (oslab_space_map_zeroed_range(space, 0x10000, 1, 11) != 0) fatal("demo: map code");
-    if (oslab_space_copy_out(space, 0x10000, ab_code, sizeof ab_code) != (int64_t)sizeof ab_code)
-        fatal("demo: copy code");
-    if (oslab_space_unmap(space, 0x10000, &pa) != 0) fatal("demo: unmap code");
-    if (oslab_space_map(space, 0x10000, pa, 13) != 0) fatal("demo: remap code RX");
-    if (oslab_space_map_zeroed_range(space, 0x30000, 1, 11) != 0) fatal("demo: map stack");
+    return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+}
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)read_le16(p) | (uint32_t)read_le16(p + 2) << 16;
+}
+static uint64_t read_le64(const uint8_t *p)
+{
+    return (uint64_t)read_le32(p) | (uint64_t)read_le32(p + 4) << 32;
+}
+/* 无符号加法回绕检查：a+b 小于 a 就说明溢出；false 时 out 不可用。 */
+static bool add_ok(uint64_t a, uint64_t b, uint64_t *out)
+{
+    *out = a + b;
+    return *out >= a;
+}
+/* ELF 的权限位（R=4/RX=5/RW=6）只作判断；段表保存装载所需的最小信息。 */
+enum { PT_LOAD = 1, ELF_R = 4, ELF_RX = 5, ELF_RW = 6 };
+struct segment { uint64_t offset, filesz, va, page_end; uint32_t flags; };
+struct image { uint64_t entry; unsigned count; struct segment loads[16]; };
+
+/* 只读：文件头/程序头/段/入口全查完才返回 true */
+static bool parse_elf(const uint8_t *f, uint64_t size, struct image *img)
+{
+    /* ① 64 位小端 ELF、RISC-V、可执行文件、64 字节文件头、56 字节程序头。 */
+    static const uint8_t magic[7] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    if (f == NULL || size < 64 || memcmp(f, magic, sizeof magic) != 0) return false;
+    if (read_le16(f + 16) != 2 || read_le16(f + 18) != 243 ||
+        read_le32(f + 20) != 1 || read_le16(f + 52) != 64 ||
+        read_le16(f + 54) != 56) return false;
+
+    /* ② 先从文件头数出整张程序头表，表格本身必须完整位于文件内。 */
+    uint64_t phoff = read_le64(f + 32), phnum = read_le16(f + 56), phend;
+    if (phnum == 0 || phnum > 16 || phoff < 64 ||
+        !add_ok(phoff, phnum * 56, &phend) || phend > size) return false;
+
+    img->entry = read_le64(f + 24);
+    img->count = 0;
+    bool entry_ok = false;                 /* 等全部程序头查完，才决定入口是否有效 */
+    for (uint64_t i = 0; i < phnum; ++i) {
+        const uint8_t *p = f + phoff + i * 56;   /* 程序头内字段从这里数，不再加 phoff */
+        uint32_t type = read_le32(p);
+        if (type == 0 || type == 6 || type == 0x6474e551) continue; /* NULL/PHDR/GNU_STACK */
+        if (type != PT_LOAD) return false;                 /* INTERP/DYNAMIC/TLS/未知 */
+
+        uint32_t flags = read_le32(p + 4);
+        uint64_t off = read_le64(p + 8), va = read_le64(p + 16);
+        uint64_t filesz = read_le64(p + 32), memsz = read_le64(p + 40);
+        uint64_t align = read_le64(p + 48), fend, vend;
+        /* ③ 文件区间和内存区间都用加法溢出检查；BSS 允许 filesz<memsz。 */
+        if (filesz > memsz || memsz == 0 || !add_ok(off, filesz, &fend) ||
+            fend > size || !add_ok(va, memsz, &vend) ||
+            va < UINT64_C(0x10000) || vend > UINT64_C(0x3ffffdf000) ||
+            (va & 4095) != 0 ||
+            (flags != ELF_R && flags != ELF_RX && flags != ELF_RW)) return false;
+        /* p_align 为 0/1 不约束；否则须为 2 的幂，且文件偏移与虚址模它同余。 */
+        if (align > 1 && ((align & (align - 1)) != 0 || va % align != off % align))
+            return false;
+
+        /* ④ 向上取整到页界；按原顺序比较，后一段只能从前一段的页界或更高处开始。 */
+        uint64_t page_end = (vend + 4095) & ~UINT64_C(4095);
+        if ((va <= OSLAB_RTC_BASE && OSLAB_RTC_BASE < page_end) ||
+            (va <= OSLAB_UART0_BASE && OSLAB_UART0_BASE < page_end)) return false;
+        if (img->count > 0 && img->loads[img->count - 1].page_end > va) return false;
+
+        struct segment *s = &img->loads[img->count++];
+        s->offset = off; s->filesz = filesz; s->va = va;
+        s->page_end = page_end; s->flags = flags;
+        /* ⑤ 入口必须为偶数，且落在某个可执行段“来自文件”的字节内。 */
+        if (flags == ELF_RX && img->entry >= va && img->entry - va < filesz)
+            entry_ok = true;
+    }
+    return img->count > 0 && entry_ok && (img->entry & 1) == 0;
 }
 
-/* 进入用户态后检查并打印 reason/status：exit 为 1，缺页等同步异常为 2。 */
-static void demo_run(const char *name, void *space, uint64_t reason, int64_t status)
-{
-    struct oslab_user_result r = {0, 0};
-    int32_t rc = oslab_space_execute(space, 0x10000, 0x31000, &r);
-    oslab_printf("%s：execute=%d，reason=%u，status=%d\n", name, (int)rc,
-                 (unsigned)r.reason, (int)r.status);
-    if (rc != 0 || r.reason != reason || r.status != status)
-        fatal("demo: unexpected execute result");
-}
 
-/* 先写两边的字母再读；切到 A 后在同一根下撤销，再次执行必须缺页。 */
-static void lab4_demo(void)
-{
-    void *a = NULL, *b = NULL;
-    if (oslab_space_create(&a) != 0 || oslab_space_create(&b) != 0)
-        fatal("demo: create space");
-    if (oslab_space_map_zeroed_range(a, 0x20000, 1, 11) != 0 ||
-        oslab_space_map_zeroed_range(b, 0x20000, 1, 11) != 0)
-        fatal("demo: map data");
-
-    struct oslab_mapping ma, mb;
-    if (oslab_space_lookup(a, 0x20000, &ma) != 0 || oslab_space_lookup(b, 0x20000, &mb) != 0 ||
-        ma.physical == mb.physical)
-        fatal("demo: A/B are not isolated");
-    oslab_printf("A 的物理页=0x%x，B 的物理页=0x%x\n", (unsigned)ma.physical, (unsigned)mb.physical);
-
-    uint8_t x = 'A', y = 'B', p = 0, q = 0;
-    if (oslab_space_copy_out(a, 0x20000, &x, 1) != 1 ||
-        oslab_space_copy_out(b, 0x20000, &y, 1) != 1 ||
-        oslab_space_copy_in(a, &p, 0x20000, 1) != 1 ||
-        oslab_space_copy_in(b, &q, 0x20000, 1) != 1)
-        fatal("demo: copy letters");
-    oslab_printf("A 读到 %c，B 读到 %c\n", p, q);
-    if (p != 'A' || q != 'B') fatal("demo: copy letters wrong");
-
-    demo_prepare(a);
-    demo_prepare(b);
-    demo_run("A 第一次", a, 1, 'A');
-    demo_run("B 第一次", b, 1, 'B');
-    if (oslab_space_activate(a) != 0) fatal("demo: activate A");
-    demo_run("A 再次（同一根）", a, 1, 'A');
-
-    uint64_t pa = 0;
-    if (oslab_space_unmap(a, 0x20000, &pa) != 0) fatal("demo: unmap A data");
-    demo_run("A 撤销映射后", a, 2, -OSLAB_EFAULT);
-    demo_run("B 仍可读", b, 1, 'B');
-
-    if (oslab_space_activate(NULL) != 0) fatal("demo: back to boot root");
-    if (oslab_page_free(pa) != 0) fatal("demo: free unmapped page");
-    if (oslab_space_destroy(b) != 0 || oslab_space_destroy(a) != 0)
-        fatal("demo: destroy space");
-    oslab_printf("手工演示结束\n");
-}
 
 /* ============================================================================
- * 最终入口：实验三阶段 B + 实验四
- * 先验完整页池，再做手工演示，最后联调实验三与 Sv39。
- * 当前预期：实验三 6/6；实验四 9/10 个用例、14/16 条记录。
+ * 实验五 · 阶段 B（步骤 3–4）：按页装入 PT_LOAD、建立用户栈和初始帧
+ * 实验四没有 space_new_page，本阶段补上；parse_elf → load_segment → 栈 → elf_load。
  * ========================================================================== */
+struct loaded_program { Space *space; uint64_t entry, sp; };  /* 一次装载的结果 */
+
+/* 本章新增：分配清零页 → 经 kernel_ptr 填本页文件字节 → 按最终权限映射。
+ * n==0 时不碰 source（BSS/页尾就是零）；映射失败时页仍归调用者，要归还。 */
+static int32_t space_new_page(Space *space, uint64_t va, uint64_t flags,
+                              const void *source, size_t n)
+{
+    uint64_t pa;
+    int32_t rc = oslab_page_alloc(&pa);
+    if (rc != 0) return rc;
+    if (n != 0) memcpy(kernel_ptr(pa), source, n);
+    rc = oslab_space_map(space, va, pa, flags);
+    if (rc != 0) (void)oslab_page_free(pa);   /* 没交给空间，这张页还归调用者 */
+    return rc;
+}
+static int32_t load_segment(Space *space, const uint8_t *file, const struct segment *s)
+{
+    /* ELF 的 4/5/6 与课程内存接口的 U|R/W/X 位值不同，只能按白名单翻译。 */
+    uint64_t flags = OSLAB_MEM_USER | OSLAB_MEM_READ;
+    if (s->flags == ELF_RX) flags |= OSLAB_MEM_EXEC;
+    if (s->flags == ELF_RW) flags |= OSLAB_MEM_WRITE;
+    /* 按 p_memsz 的页界循环；每页只抄它自己落在 p_filesz 内的那一段。 */
+    for (uint64_t va = s->va; va < s->page_end; va += 4096) {
+        uint64_t within = va - s->va;             /* 页首在段内的偏移 */
+        uint64_t n = within < s->filesz ? s->filesz - within : 0;  /* BSS 页为 0 */
+        if (n > 4096) n = 4096;                   /* 一页最多只抄 4096 字节 */
+        int32_t rc = space_new_page(space, va, flags,
+                                    n ? file + s->offset + within : NULL, (size_t)n);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+static int32_t elf_load(const uint8_t *file, uint64_t size, struct loaded_program *out)
+{
+    struct image img;
+    if (!parse_elf(file, size, &img)) return -OSLAB_ENOEXEC;  /* 先只读校验，不占页 */
+    Space *space;
+    int32_t rc = space_new(&space);
+    if (rc != 0) return rc;
+    /* 到这一步才开始分配；中途失败统一走 fail 回收这个新空间。 */
+    for (unsigned i = 0; i < img.count; ++i) {
+        rc = load_segment(space, file, &img.loads[i]);
+        if (rc != 0) goto fail;
+    }
+    /* 16 页用户栈 [0x3ffffe0000, 0x3fffff0000)，U|R|W；下面一页不映射 */
+    rc = oslab_space_map_zeroed_range(
+        space, OSLAB_USER_STACK_TOP - OSLAB_USER_STACK_SIZE,
+        OSLAB_USER_STACK_SIZE / 4096,
+        OSLAB_MEM_USER | OSLAB_MEM_READ | OSLAB_MEM_WRITE);
+    if (rc != 0) goto fail;
+    uint64_t sp = OSLAB_USER_STACK_TOP - 32;   /* 0x3ffffeffe0，16 字节对齐 */
+    uint64_t frame[3] = {0, 0, 0};               /* argc、argv[0]、envp[0] 三个 0 */
+    if (oslab_space_copy_out(space, sp, frame, sizeof frame) != (int64_t)sizeof frame) {
+        rc = -OSLAB_EIO;
+        goto fail;
+    }
+    out->space = space;
+    out->entry = img.entry;
+    out->sp = sp;
+    return 0;
+fail:
+    space_destroy(space);                       /* 已映进空间的页/页表一并回收；未映射页在 space_new_page 已还 */
+    return rc;
+}
+
+
+
+/* ============================================================================
+ * 实验五 · 阶段 C（步骤 5–6）：单槽任务、write 与 exit
+ * 实现 create/address_space/run/join、task_write，并在 dispatch 接入 write=64 / exit=93。
+ * ========================================================================== */
+struct task {
+    bool present, running, exited;
+    uint64_t id;
+    struct loaded_program program;
+    int32_t status;
+    uint32_t reason;
+};
+static struct task task;
+static uint64_t next_id = 1;
+/* running 只在本任务通过 oslab_space_execute 进入 U 态及其陷阱处理期间为真。 */
+static void *task_current_space(void) { return task.running ? task.program.space : NULL; }
+int32_t oslab_task_create(const uint8_t *elf, uint64_t elf_bytes, uint64_t *out_task)
+{
+    if (out_task == NULL) return -OSLAB_EINVAL;
+    *out_task = 0;                              /* 失败时也必须把旧值清掉 */
+    if (elf == NULL || elf_bytes > INT64_MAX) return -OSLAB_EINVAL;
+    if (task.present) return -OSLAB_EAGAIN;     /* 单槽被占（包括已退出待 join） */
+    if (next_id > INT64_MAX) return -OSLAB_EOVERFLOW;
+    struct loaded_program p;
+    int32_t rc = elf_load(elf, elf_bytes, &p);  /* 失败不占槽、不消耗 next_id */
+    if (rc != 0) return rc;
+    memset(&task, 0, sizeof task);              /* 只清槽；next_id 在槽外 */
+    task.present = true;
+    task.id = next_id++;
+    task.program = p;
+    *out_task = task.id;
+    return 0;
+}
+int32_t oslab_task_address_space(uint64_t id, void **out_space)
+{
+    if (out_space == NULL) return -OSLAB_EINVAL;
+    if (!task.present || task.id != id) return -OSLAB_ENOENT;  /* 不命中不改 out */
+    *out_space = task.program.space;           /* 借出，仍归任务所有 */
+    return 0;
+}
+int32_t oslab_task_run(void)
+{
+    if (!task.present || task.running || task.exited) return -OSLAB_EBUSY;
+    task.running = true;                        /* write 靠它取当前任务空间 */
+    struct oslab_user_result r;
+    int32_t rc = oslab_space_execute(task.program.space, task.program.entry,
+                                     task.program.sp, &r);
+    task.running = false;                       /* 已回到调用者内核现场 */
+    if (rc == 0) {
+        task.status = (int32_t)r.status;
+        task.reason = (uint32_t)r.reason;
+        task.exited = true;                     /* 结果保留到 join 才清槽 */
+    }
+    return rc;
+}
+int32_t oslab_task_join(uint64_t id, int32_t *out_status, uint32_t *out_reason)
+{
+    if (out_status == NULL || out_reason == NULL) return -OSLAB_EINVAL;
+    if (!task.present || task.id != id) return -OSLAB_ENOENT;
+    if (!task.exited) {
+        int32_t rc = oslab_task_run();          /* 没跑过就先跑到结束；已退出可直接回收 */
+        if (rc != 0) return rc;
+    }
+    int32_t rc = space_destroy((Space *)task.program.space);  /* 内部接口，不走禁止借用的包装 */
+    if (rc != 0) return rc;
+    *out_status = task.status;                  /* 回收成功后才写输出并清槽 */
+    *out_reason = task.reason;
+    memset(&task, 0, sizeof task);
+    return 0;
+}
+int32_t oslab_space_destroy(void *handle)
+{
+    if (handle == NULL) return -OSLAB_EINVAL;
+    if (task.present && handle == task.program.space) return -OSLAB_EPERM; /* 任务空间只能 join 回收 */
+    return space_destroy((Space *)handle);
+}
+static int32_t user_range_check(void *space, uint64_t va, uint64_t length, bool to_user)
+{
+    return user_validate((Space *)space, va, length, to_user); /* 只是一行短别名 */
+}
+static int64_t task_write(uint64_t fd, uint64_t va, uint64_t count)
+{
+    if (fd != 1 && fd != 2) return -OSLAB_EBADF;
+    if (count == 0) return 0;                  /* 0 字节不访问 va */
+    void *space = task_current_space();
+    int32_t rc = user_range_check(space, va, count, false);   /* 整段先验：-75 回绕，-14 不可读 */
+    if (rc != 0) return rc;
+    uint8_t buf[128];
+    for (uint64_t done = 0; done < count;) {
+        uint64_t n = count - done;
+        if (n > sizeof buf) n = sizeof buf;
+        if (oslab_space_copy_in(space, buf, va + done, n) != (int64_t)n)
+            fatal("write copy_in");
+        for (uint64_t i = 0; i < n; ++i) oslab_uart_put(buf[i]);
+        done += n;
+    }
+    return (int64_t)count;                     /* 整段发完才返回 count */
+}
+
+/* ===== 替换实验三 dispatch：U 态 ecall 处理任务 exit/write ===== */
+void dispatch(struct frame *f)
+{
+    if (execution.active && (f->sstatus & 0x100) == 0) {
+        if (f->scause == 8) {               /* U 态 ecall */
+            if (f->x[17] == OSLAB_SYS_EXIT) {
+                uint64_t code = f->x[10];
+                if (task.running) code = (uint8_t)code;   /* 任务只交低 8 位；短程序保留完整值 */
+                finish_user(f, code <= INT32_MAX ? (int64_t)code : -OSLAB_EINVAL);
+            } else if (task.running && f->x[17] == OSLAB_SYS_WRITE) {
+                f->x[10] = (uint64_t)task_write(f->x[10], f->x[11], f->x[12]); /* a0=返回值 */
+                f->sepc += 4;                                                /* 跳过 ecall 一次 */
+            } else {
+                f->x[10] = (uint64_t)(int64_t)-OSLAB_ENOSYS;
+                f->sepc += 4;
+            }
+            return;
+        }
+        if (f->scause == CLOCK_TICK) {       /* U 态时钟：不计数，取消期限 */
+            if (oslab_sbi_time_set_timer(UINT64_MAX).error != 0)
+                fatal("cancel user clock failed");
+            return;
+        }
+        if ((f->scause >> 63) == 0) {       /* U 态同步故障：结束本次执行 */
+            finish_user(f, -OSLAB_EFAULT);
+            return;
+        }
+    } else if ((f->sstatus & 0x100) && f->scause == CLOCK_TICK) {
+        supervisor_clock();
+        return;
+    }
+    fatal("unhandled trap");
+}
+
+/* ===== 本实验入口 ===== */
 __attribute__((noreturn)) void oslab_main(void)
 {
     trap_install();
-    if (teaching_map_pool() != 0)
-        fatal("teaching_map_pool failed: use boot root with SIE=0");
-
-    teaching_try_pages(kernel_ptr);              /* 阶段 A：两页写 A/B，先还一页再读另一页 */
-    oslab_judge_lab_4_group_physical_pages_testcase();
-    lab4_demo();                                 /* 手工演示：A/B 同址隔离与撤销映射 */
-    oslab_judge_lab_3_testcase();                /* 回接实验三：用户态与 execute */
-    oslab_judge_lab_4_group_sv39_testcase();
-
+    if (teaching_map_pool() != 0) {
+        oslab_printf("map pool failed\n");
+    } else {
+        int32_t rc = teaching_run("hello");      /* 先 hello（退出 0） */
+        if (rc == 0) rc = teaching_run("cat");
+        if (rc != 0) oslab_printf("run: %d\n", rc);
+        oslab_judge_lab_5_testcase();            /* 最后才跑公开验收 */
+    }
     oslab_uart_flush();
     (void)oslab_sbi_system_reset(0, 0);
     for (;;) __asm__ volatile("wfi");
