@@ -1,6 +1,6 @@
 /**
  * @file
- * @brief exp3\exp4\exp5\exp6
+ * @brief exp3\exp4\exp5\exp6\exp7
  *
  */
 #include <oslab/framework.h>
@@ -386,36 +386,25 @@ _Static_assert(offsetof(struct frame, kernel_sp) == 288, "frame kernel_sp offset
 _Static_assert(sizeof(struct frame)==304,"trap frame size");
 extern void trap_entry(void);
 void dispatch(struct frame *f);
-static void trap_install(void) 
-{ 
-    __asm__ volatile("csrw stvec, %0\ncsrw sscratch, zero" :: "r"(trap_entry) : "memory"); 
+static void trap_install(void)
+{
+    __asm__ volatile("csrw stvec, %0\ncsrw sscratch, zero" :: "r"(trap_entry) : "memory");
 }
 
 static _Noreturn void fatal(const char *why)
 {
-    oslab_printf("[fatal] %s\n", why); 
-    oslab_uart_flush(); 
+    oslab_printf("[fatal] %s\n", why);
+    oslab_uart_flush();
     (void)oslab_sbi_system_reset(0, 0);
     for (;;) __asm__ volatile("wfi");
 }
 static inline uint64_t read_time(void)
 {
-    uint64_t now; __asm__ volatile("rdtime %0" : "=r"(now)); 
+    uint64_t now; __asm__ volatile("rdtime %0" : "=r"(now));
     return now;
 }
 
 #define CLOCK_TICK ((UINT64_C(1) << 63) | UINT64_C(5))
-static volatile unsigned ticks;       /* 只有陷阱处理会加它；主循环只读 */
-static void supervisor_clock(void)
-{
-    ticks++;
-    if (ticks < 3) {
-        uint64_t now = read_time();
-        (void)oslab_sbi_time_set_timer(now + UINT64_C(10000));
-    } else {
-        (void)oslab_sbi_time_set_timer(UINT64_MAX);
-    }
-}
 
 /* ============================================================================
  * 实验三 · 阶段 B（步骤 5–7）：进入用户态并处理陷阱
@@ -580,10 +569,82 @@ static bool parse_elf(const uint8_t *f, uint64_t size, struct image *img)
 
 
 /* ============================================================================
+ * 实验七 · 阶段 A（步骤 1–2）：带参任务、任务表与轮转基础
+ * 步骤 1 把 argv 复制到新任务用户栈并传入 argc；步骤 2 把单任务槽扩成任务表，
+ * 用 FIFO 就绪队列和各自的现场/内核栈实现 yield 轮转，join 只等并回收目标任务。
+ * 本阶段暂不启用时钟、睡眠和输入等待。
+ * ========================================================================== */
+/* 严格 UTF-8：拒绝 NUL、过长编码、代理区和越界码点，并限制单个参数长度。 */
+static bool valid_utf8(const uint8_t *s, uint64_t n)
+{
+    if (n > OSLAB_USER_ARG_BYTES_MAX || (n != 0 && s == NULL)) return false;
+    for (uint64_t i = 0; i < n;) {
+        uint32_t c = s[i++], low;
+        unsigned more;
+        if (c == 0) return false;
+        if (c < 0x80) continue;
+        if (c >= 0xC2 && c <= 0xDF) { more = 1; c &= 0x1F; low = 0x80; }
+        else if (c >= 0xE0 && c <= 0xEF) { more = 2; c &= 0x0F; low = 0x800; }
+        else if (c >= 0xF0 && c <= 0xF4) { more = 3; c &= 0x07; low = 0x10000; }
+        else return false;
+        if (n - i < more) return false;
+        while (more--) {
+            uint32_t b = s[i++];
+            if ((b & 0xC0) != 0x80) return false;
+            c = (c << 6) | (b & 0x3F);
+        }
+        if (c < low || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return false;
+    }
+    return true;
+}
+
+/* words[0]=argc，words[1..argc]=argv，末尾两项为 argv/envp 的结尾 0。 */
+struct arg_frame { uint64_t sp, words[OSLAB_USER_ARGC_MAX + 3]; };
+static int32_t arg_frame_prepare(struct arg_frame *f, uint64_t argc,
+                                 const struct oslab_argument *argv)
+{
+    if (argc > OSLAB_USER_ARGC_MAX || (argc != 0 && argv == NULL)) return -OSLAB_EINVAL;
+    memset(f, 0, sizeof *f);
+    f->words[0] = argc;
+    uint64_t total = 0, cursor = OSLAB_USER_STACK_TOP;
+    for (uint64_t i = 0; i < argc; i++)
+        if (!valid_utf8(argv[i].bytes, argv[i].length)) return -OSLAB_EINVAL;
+    /* 字符串从栈顶向下放，各补一个 NUL，连同 NUL 不超过 4096 字节。 */
+    for (uint64_t i = argc; i > 0; i--) {
+        uint64_t n = argv[i - 1].length + 1;
+        if (n > OSLAB_USER_ARG_TOTAL_BYTES_MAX - total) return -OSLAB_EINVAL;
+        total += n;
+        cursor -= n;
+        f->words[i] = cursor;
+    }
+    /* 指针表放在字符串下方，初始 sp 向下对齐到 16 字节。 */
+    f->sp = (cursor - (argc + 3) * sizeof(uint64_t)) & ~UINT64_C(15);
+    return 0;
+}
+static int32_t write_arg_frame(void *space, const struct arg_frame *f, uint64_t argc,
+                               const struct oslab_argument *argv)
+{
+    int64_t rc = oslab_space_copy_out(space, f->sp, f->words,
+                                      (argc + 3) * sizeof(uint64_t));
+    if (rc < 0) return (int32_t)rc;
+    for (uint64_t i = 0; i < argc; i++) {
+        if (argv[i].length &&
+            (rc = oslab_space_copy_out(space, f->words[i + 1], argv[i].bytes,
+                                       argv[i].length)) < 0)
+            return (int32_t)rc;
+        uint8_t zero = 0;                          /* 空串也指向自己的结尾 NUL */
+        if ((rc = oslab_space_copy_out(space, f->words[i + 1] + argv[i].length,
+                                       &zero, 1)) < 0)
+            return (int32_t)rc;
+    }
+    return 0;
+}
+
+/* ============================================================================
  * 实验五 · 阶段 B（步骤 3–4）：按页装入 PT_LOAD、建立用户栈和初始帧
  * 实验四没有 space_new_page，本阶段补上；parse_elf → load_segment → 栈 → elf_load。
  * ========================================================================== */
-struct loaded_program { Space *space; uint64_t entry, sp; };  /* 一次装载的结果 */
+struct loaded_program { Space *space; uint64_t entry, sp, argc; };  /* 一次装载的结果 */
 
 /* 本章新增：分配清零页 → 经 kernel_ptr 填本页文件字节 → 按最终权限映射。
  * n==0 时不碰 source（BSS/页尾就是零）；映射失败时页仍归调用者，要归还。 */
@@ -615,12 +676,16 @@ static int32_t load_segment(Space *space, const uint8_t *file, const struct segm
     }
     return 0;
 }
-static int32_t elf_load(const uint8_t *file, uint64_t size, struct loaded_program *out)
+static int32_t elf_load(const uint8_t *file, uint64_t size, uint64_t argc,
+                        const struct oslab_argument *argv, struct loaded_program *out)
 {
     struct image img;
     if (!parse_elf(file, size, &img)) return -OSLAB_ENOEXEC;  /* 先只读校验，不占页 */
+    struct arg_frame frame;
+    int32_t rc = arg_frame_prepare(&frame, argc, argv);
+    if (rc != 0) return rc;
     Space *space;
-    int32_t rc = space_new(&space);
+    rc = space_new(&space);
     if (rc != 0) return rc;
     /* 到这一步才开始分配；中途失败统一走 fail 回收这个新空间。 */
     for (unsigned i = 0; i < img.count; ++i) {
@@ -633,19 +698,16 @@ static int32_t elf_load(const uint8_t *file, uint64_t size, struct loaded_progra
         OSLAB_USER_STACK_SIZE / 4096,
         OSLAB_MEM_USER | OSLAB_MEM_READ | OSLAB_MEM_WRITE);
     if (rc != 0) goto fail;
-    uint64_t sp = OSLAB_USER_STACK_TOP - 32;   /* 0x3ffffeffe0，16 字节对齐 */
-    uint64_t frame[3] = {0, 0, 0};               /* argc、argv[0]、envp[0] 三个 0 */
-    if (oslab_space_copy_out(space, sp, frame, sizeof frame) != (int64_t)sizeof frame) {
-        rc = -OSLAB_EIO;
-        goto fail;
-    }
+    rc = write_arg_frame(space, &frame, argc, argv);  /* 布局已算好，写入新栈 */
+    if (rc != 0) goto fail;
     /* 实验六 · 阶段 A：最高段按 va 排序，最后一段的 page_end 就是堆起点；
      * 只算 PT_LOAD 的 p_memsz 页界，不把用户栈算进去（hello-c 为 0x13000）。 */
     rc = oslab_space_brk_init(space, img.loads[img.count - 1].page_end);
     if (rc != 0) goto fail;
     out->space = space;
     out->entry = img.entry;
-    out->sp = sp;
+    out->sp = frame.sp;
+    out->argc = argc;
     return 0;
 fail:
     space_destroy(space);                       /* 已映进空间的页/页表一并回收；未映射页在 space_new_page 已还 */
@@ -701,98 +763,365 @@ uint64_t oslab_space_brk(void *handle, uint64_t requested)
 }
 
 /* ============================================================================
- * 实验五 · 阶段 C（步骤 5–6）：单槽任务、write/exit 与回收
- * 单槽 task 和 create/address_space/run/join、write/exit 处理由本阶段引入。
+ * 实验七 · 阶段 A（步骤 1–2）：带参任务、任务表与轮转基础
+ * 每个任务拥有自己的程序映像、内核现场和 32 KiB 内核栈；就绪队列按 FIFO 存槽号，
+ * yield 时当前任务回到队尾，run_once 在一次交回后返回，join 等到目标退出再回收。
+ * 本阶段还没有时钟抢占、sleep 或输入等待。
  * ========================================================================== */
-/* ============================================================================
- * 实验六 · 阶段 B（步骤 3）：任务自己的内核栈、yield 后从原现场继续
- * 在上一阶段的 task 上原位扩展：加 context/stack，把 running 改名为 current，
- * create 补初始 context；新增 enter/return_to_caller/run_once/task_syscall，
- * 并把 run 改为循环 run_once。以下保留两阶段完成后的最终形态。
- * ========================================================================== */
-#define TASK_KSTACK (32U * 1024U)          /* 仅一个槽；yield 时陷阱帧+调用栈都留在它上面 */
-struct context { uint64_t ra, sp, s[12]; }; /* 112 字节：ra@0，sp@8，s0..s11@16..104 */
+#define TASK_SLOTS 4U
+#define TASK_KSTACK (32U * 1024U)
+#define NO_EVENT UINT64_MAX
+#define QUANTUM_TICKS UINT64_C(10000)       /* time 10 MHz：1 ms = 10000 拍 */
+enum task_state { T_FREE, T_READY, T_RUNNING, T_SLEEPING, T_WAIT_INPUT, T_EXITED };
+/* oslab_task_switch 保存 ra/sp/s0~s11，共 112 字节；首次切换到新任务时 ra 指向 enter。 */
+struct context { uint64_t ra, sp, s[12]; };
+
+/* 一个槽保存一份完整任务；槽号是内部下标，对外返回的是只增不复用的任务号 id。 */
 struct task {
-    bool present, current, exited;          /* 槽被占 / 正在用 CPU / 已有终态 */
-    uint64_t id;
+    uint64_t id, deadline;                  /* deadline 仅在 T_SLEEPING 时有效 */
+    enum task_state state;
     int32_t status;
     uint32_t reason;
     struct loaded_program program;
-    struct context context;                 /* 内核现场；第一次 ra=enter、sp=stack高端 */
-    _Alignas(16) uint8_t stack[TASK_KSTACK];/* 任务内核栈向低地址长，16 字节对齐 */
+    struct context context;
+    _Alignas(16) uint8_t stack[TASK_KSTACK];
 };
-static struct task task;
-static uint64_t next_id = 1;                /* 实验五已有；清槽时不清它 */
-static struct context caller;               /* 唯一 run_once 调用者的内核现场 */
-static void *task_current_space(void) { return task.current ? task.program.space : NULL; }
+static struct task tasks[TASK_SLOTS];
+/* 环形 FIFO 只存槽号；T_READY 的任务在队中出现且只出现一次。 */
+static unsigned ready[TASK_SLOTS], ready_head, ready_len;
+static struct context sched_context;          /* 调度器自己的内核现场 */
+static int current = -1;                      /* 当前运行任务的槽下标，-1 表示在调度器 */
+static uint64_t next_id = 1;                  /* 任务号只增不减，回收槽也不重置 */
+static uint64_t quantum = NO_EVENT;           /* 当前时间片的绝对截止拍数 */
+static uint64_t next_input = NO_EVENT;        /* 下一次轮询 UART 的绝对时刻 */
+/* owner=0 表示无人读 stdin；generation 只在归属真正变化时加一，用于判废旧 read。 */
+static uint64_t stdin_owner, stdin_generation;
+static int32_t input_byte = -1;               /* 中断与 read 共用；0..255 都是有效字节 */
+
+static void arm_timer(void);
+static void new_quantum(void);
+static bool has_input_waiters(void);
+static void task_wake_input(uint64_t id);
+static void task_yield_current(void);
+
+static void ready_push(unsigned slot)
+{
+    ready[(ready_head + ready_len++) % TASK_SLOTS] = slot;
+}
+static unsigned ready_pop(void)
+{
+    unsigned slot = ready[ready_head];
+    ready_head = (ready_head + 1) % TASK_SLOTS;
+    ready_len--;
+    return slot;
+}
+/* 已退出但未 join 的槽仍能查到；槽清零后旧任务号立即失效。 */
+static struct task *find_slot(uint64_t id)
+{
+    for (unsigned i = 0; i < TASK_SLOTS; i++)
+        if (tasks[i].state != T_FREE && tasks[i].id == id) return &tasks[i];
+    return NULL;
+}
+static void *task_current_space(void)
+{
+    return current >= 0 ? tasks[current].program.space : NULL;
+}
 
 extern void oslab_task_switch(struct context *old, const struct context *next);
 extern _Noreturn void oslab_task_enter(uint64_t entry, uint64_t sp,
                                        uint64_t kernel_sp, uint64_t argc);
+/* 首次切进新任务时先到这里，把该任务的内核栈顶交给汇编去 sret 进入用户态。 */
 static _Noreturn void enter(void)
 {
     uint64_t kernel_sp;
-    __asm__ volatile("mv %0, sp" : "=r"(kernel_sp)); /* 当前已是在 task.stack 内 */
-    oslab_task_enter(task.program.entry, task.program.sp, kernel_sp, 0);
+    __asm__ volatile("mv %0, sp" : "=r"(kernel_sp));  /* 此时已在新任务的内核栈上 */
+    oslab_task_enter(tasks[current].program.entry, tasks[current].program.sp,
+                     kernel_sp, tasks[current].program.argc);
+}
+
+/* 先找空槽并装载；全部成功才占用槽、分配任务号并入就绪队列。 */
+static int32_t create_common(const uint8_t *elf, uint64_t bytes, uint64_t argc,
+                             const struct oslab_argument *argv, uint64_t *out)
+{
+    unsigned slot = 0;
+    while (slot < TASK_SLOTS && tasks[slot].state != T_FREE) slot++;
+    if (slot == TASK_SLOTS) return -OSLAB_EAGAIN;
+    if (next_id > INT64_MAX) return -OSLAB_EOVERFLOW;
+    struct loaded_program p;
+    int32_t rc = elf_load(elf, bytes, argc, argv, &p);
+    if (rc != 0) return rc;
+    struct task *t = &tasks[slot];
+    memset(t, 0, sizeof *t);
+    t->id = next_id++;
+    t->state = T_READY;
+    t->program = p;
+    /* 新任务从未调用过 switch：第一次 ret 跳到 enter，并使用自己的内核栈顶。 */
+    t->context = (struct context){ .ra = (uintptr_t)enter,
+                                   .sp = (uintptr_t)t->stack + sizeof t->stack };
+    ready_push(slot);
+    *out = t->id;
+    return 0;
+}
+int32_t oslab_task_create_args(const uint8_t *elf, uint64_t elf_bytes, uint64_t argc,
+                               const struct oslab_argument *argv, uint64_t *out_task)
+{
+    if (out_task == NULL) return -OSLAB_EINVAL;
+    *out_task = 0;
+    if (elf == NULL || elf_bytes > INT64_MAX || argc < 1 ||
+        argc > OSLAB_USER_ARGC_MAX || argv == NULL) return -OSLAB_EINVAL;
+    return create_common(elf, elf_bytes, argc, argv, out_task);
 }
 int32_t oslab_task_create(const uint8_t *elf, uint64_t elf_bytes, uint64_t *out_task)
 {
     if (out_task == NULL) return -OSLAB_EINVAL;
     *out_task = 0;
     if (elf == NULL || elf_bytes > INT64_MAX) return -OSLAB_EINVAL;
-    if (task.present) return -OSLAB_EAGAIN;
-    if (next_id > INT64_MAX) return -OSLAB_EOVERFLOW;
-    struct loaded_program p;
-    int32_t rc = elf_load(elf, elf_bytes, &p);
-    if (rc != 0) return rc;
-    memset(&task, 0, sizeof task);
-    task.present = true;
-    task.id = next_id++;
-    task.program = p;
-    task.context.ra = (uintptr_t)enter;        /* 首次 switch 的 ret 跳到 enter */
-    task.context.sp = (uintptr_t)task.stack + sizeof task.stack; /* 栈从高地址向低地址用 */
-    *out_task = task.id;
-    return 0;
+    return create_common(elf, elf_bytes, 0, NULL, out_task);  /* 无参：argc=0 */
 }
 
+/* ============================================================================
+ * 实验七 · 阶段 B（步骤 3–5）：时钟抢占、定时睡眠与输入等待
+ * 每片时间片是绝对期限；sleep 离开就绪队列由时钟到期唤醒；read 无字节时阻塞，
+ * 时钟每 10 ms 轮询 UART，stdin owner 改变后旧读者以 -EBADF 结束。
+ * ========================================================================== */
+/* 无符号回绕下的“已到期”：只保证期限相差小于 2^63 的情形。 */
+static bool reached(uint64_t now, uint64_t deadline)
+{
+    return now - deadline < (UINT64_C(1) << 63);
+}
+/* 两个绝对期限取最早；NO_EVENT 表示缺席，到期或已过归并到 now。 */
+static uint64_t next_event(uint64_t now, uint64_t a, uint64_t b)
+{
+    if (b == NO_EVENT) return a;
+    if (reached(now, b)) return now;
+    if (a == NO_EVENT || b - now < a - now) return b;
+    return a;
+}
+static bool has_blocked(void)
+{
+    /* 就绪队列空不一定要结束：还有睡眠或等输入的任务就要继续等事件。 */
+    for (unsigned i = 0; i < TASK_SLOTS; i++)
+        if (tasks[i].state == T_SLEEPING || tasks[i].state == T_WAIT_INPUT) return true;
+    return false;
+}
+static bool has_input_waiters(void)
+{
+    for (unsigned i = 0; i < TASK_SLOTS; i++)
+        if (tasks[i].state == T_WAIT_INPUT) return true;
+    return false;
+}
+/* 只唤醒一个仍因输入而阻塞的指定任务，避免已经拿到数据的任务重复入队。 */
+static void task_wake_input(uint64_t id)
+{
+    for (unsigned i = 0; i < TASK_SLOTS; i++)
+        if (tasks[i].id == id && tasks[i].state == T_WAIT_INPUT) {
+            tasks[i].state = T_READY;
+            ready_push(i);
+            return;
+        }
+}
+/* 同一 owner 重复设置不换代；真的易主就换代，并唤醒旧读者让它退出原来的 read。 */
+static void change_stdin_owner(uint64_t id)
+{
+    uint64_t old = stdin_owner;
+    if (old == id) return;
+    stdin_owner = id;
+    stdin_generation++;
+    if (old != 0) task_wake_input(old);
+}
+/* 当前任务身份；调度器上下文没有任务，返回 0。 */
+static uint64_t task_current_id(void)
+{
+    return current >= 0 ? tasks[current].id : 0;
+}
+/* 存活包括 READY/RUNNING/睡眠/等输入；EXITED 即使尚未 join 也不算。 */
+static bool task_live(uint64_t id)
+{
+    struct task *t = find_slot(id);
+    return t && t->state != T_EXITED;
+}
+int32_t oslab_task_set_stdin_owner(uint64_t task)
+{
+    if (task != 0 && !task_live(task)) return -OSLAB_ENOENT;
+    change_stdin_owner(task);
+    return 0;
+}
+/* 把最近的绝对期限交给 SBI：当前时间片、睡眠期限和下一次输入轮询取最早。 */
+static void arm_timer(void)
+{
+    uint64_t now = read_time(), next = NO_EVENT;
+    if (current >= 0) next = next_event(now, next, quantum);
+    for (unsigned i = 0; i < TASK_SLOTS; i++)
+        if (tasks[i].state == T_SLEEPING)
+            next = next_event(now, next, tasks[i].deadline);
+    if (!has_input_waiters()) next_input = NO_EVENT;
+    else if (next_input == NO_EVENT) next_input = now + UINT64_C(100000); /* 10 ms */
+    next = next_event(now, next, next_input);
+    if (oslab_sbi_time_set_timer(next).error != 0) fatal("set timer");
+}
+/* 每次真正分派到 CPU 才重设一整片；单纯唤醒其他任务不替它续期。 */
+static void new_quantum(void)
+{
+    quantum = read_time() + QUANTUM_TICKS;
+    arm_timer();
+}
+/* S 态 SIE 保持关闭，只开 sie.STIE 与 U 态读 time 的权限；时钟在 U 态才形成抢占。 */
+static void timer_start(void)
+{
+    __asm__ volatile("csrci sstatus, 2\n\tcsrsi scounteren, 2\n\tcsrs sie, %0"
+                     :: "r"(UINT64_C(32)) : "memory");
+}
+/* 按期限、再按任务号唤醒所有到期者；按这个顺序入就绪队列。 */
+static void wake_due_sleepers(uint64_t now)
+{
+    for (;;) {
+        int best = -1;
+        for (unsigned i = 0; i < TASK_SLOTS; i++) {
+            struct task *c = &tasks[i];
+            if (c->state != T_SLEEPING || !reached(now, c->deadline)) continue;
+            if (best < 0 || now - c->deadline > now - tasks[best].deadline ||
+                (c->deadline == tasks[best].deadline && c->id < tasks[best].id))
+                best = (int)i;
+        }
+        if (best < 0) break;
+        tasks[best].state = T_READY;
+        ready_push((unsigned)best);
+    }
+}
+/* 时钟中断：先处理到期睡眠和输入轮询，再决定当前任务是否用完时间片。 */
+static void task_timer(void)
+{
+    uint64_t now = read_time();
+    wake_due_sleepers(now);
+    if (next_input != NO_EVENT && reached(now, next_input)) {
+        next_input = NO_EVENT;
+        if (input_byte < 0 && has_input_waiters()) input_byte = oslab_uart_try_get();
+        /* 只暂存一个字节并唤醒 owner；真正写用户页等它恢复后做。 */
+        if (input_byte >= 0) task_wake_input(stdin_owner);
+    }
+    if (current >= 0 && quantum != NO_EVENT && reached(now, quantum)) {
+        task_yield_current();
+        return;
+    }
+    arm_timer();
+}
+
+/* 离开任务栈：清 current、撤销当前时间片，重设剩余事件后切回启动根保存现场。 */
+static void switch_away(void)
+{
+    int slot = current;
+    current = -1;
+    quantum = NO_EVENT;
+    arm_timer();
+    oslab_space_activate(NULL);
+    oslab_task_switch(&tasks[slot].context, &sched_context);
+}
+static void task_yield_current(void)
+{
+    /* 先把状态改成就绪并排到队尾，再切走，否则调度器找不到这个任务。 */
+    tasks[current].state = T_READY;
+    ready_push((unsigned)current);
+    switch_away();
+}
+/* 登记等待原因与绝对期限后让出；再次被调度并返回时，所等事件已经满足。 */
+static void block(enum task_state why, uint64_t deadline)
+{
+    tasks[current].state = why;
+    tasks[current].deadline = deadline;
+    switch_away();
+}
+/* 只能在调度器上下文调用；没有就绪任务时，有阻塞任务就 wfi 等事件，否则结束。 */
+static int run_scheduler(bool once)
+{
+    if (current >= 0 || (ready_len == 0 && !has_blocked())) return -OSLAB_EBUSY;
+    for (;;) {
+        if (ready_len == 0) {
+            oslab_space_activate(NULL);
+            if (!has_blocked()) break;
+            /* SIE=0 时先 wfi；紧接的临时开-关让挂起中断进入 S 态处理，再重新关。 */
+            __asm__ volatile("wfi\n\tcsrsi sstatus, 2\n\tcsrci sstatus, 2" ::: "memory");
+            continue;
+        }
+        unsigned slot = ready_pop();
+        current = (int)slot;
+        tasks[slot].state = T_RUNNING;
+        oslab_space_activate(tasks[slot].program.space);
+        uint64_t sie;
+        __asm__ volatile("csrr %0, sie" : "=r"(sie));
+        if ((sie & UINT64_C(32)) != 0) new_quantum();  /* 仅在开启 STIE 后启用时间片 */
+        /* 切到任务栈；它让出、阻塞、被抢占或退出后才回到这一行。 */
+        oslab_task_switch(&sched_context, &tasks[slot].context);
+        if (once) break;
+    }
+    return 0;
+}
+int32_t oslab_task_run_once(void) { return run_scheduler(true); }
+int32_t oslab_task_run(void) { return run_scheduler(false); }
+
+/* 先写退出结果和终态，再交回调度器；退出者不能再入队。 */
+static _Noreturn void task_exit_current(int32_t status, uint32_t reason)
+{
+    struct task *t = &tasks[current];
+    t->status = status;
+    t->reason = reason;
+    t->state = T_EXITED;
+    /* 退出者若拥有 stdin，先撤归属并换代，让旧 read 不能继续消费。 */
+    if (stdin_owner == t->id) change_stdin_owner(0);
+    switch_away();
+    fatal("exited task resumed");
+}
+int32_t oslab_task_join(uint64_t task_id, int32_t *out_status, uint32_t *out_reason)
+{
+    if (out_status == NULL || out_reason == NULL) return -OSLAB_EINVAL;
+    struct task *t = find_slot(task_id);
+    if (t == NULL) return -OSLAB_ENOENT;
+    /* 每次只推进一个回合，其他任务可能被调度；目标退出即可结束等待。 */
+    while (t->state != T_EXITED) {
+        int32_t rc = run_scheduler(true);
+        if (rc != 0) return rc;
+    }
+    int32_t status = t->status;
+    uint32_t reason = t->reason;
+    unsigned slot = (unsigned)(t - tasks);
+    /* 直接调实验四内部回收：公开 oslab_space_destroy 会拒绝任务仍持有的空间。 */
+    int32_t rc = space_destroy((Space *)t->program.space);
+    if (rc != 0) return rc;
+    memset(&tasks[slot], 0, sizeof tasks[slot]);  /* 成功后旧任务号立即失效 */
+    *out_status = status;
+    *out_reason = reason;
+    return 0;
+}
 int32_t oslab_task_address_space(uint64_t id, void **out_space)
 {
     if (out_space == NULL) return -OSLAB_EINVAL;
-    if (!task.present || task.id != id) return -OSLAB_ENOENT;  /* 不命中不改 out */
-    *out_space = task.program.space;           /* 借出，仍归任务所有 */
+    struct task *t = find_slot(id);
+    if (t == NULL) return -OSLAB_ENOENT;
+    *out_space = t->program.space;                 /* 借出，不转移所有权 */
     return 0;
 }
-int32_t oslab_task_join(uint64_t id, int32_t *out_status, uint32_t *out_reason)
-{
-    if (out_status == NULL || out_reason == NULL) return -OSLAB_EINVAL;
-    if (!task.present || task.id != id) return -OSLAB_ENOENT;
-    if (!task.exited) {
-        int32_t rc = oslab_task_run();          /* 没跑过就先跑到结束；已退出可直接回收 */
-        if (rc != 0) return rc;
-    }
-    int32_t rc = space_destroy((Space *)task.program.space);  /* 内部接口，不走禁止借用的包装 */
-    if (rc != 0) return rc;
-    *out_status = task.status;                  /* 回收成功后才写输出并清槽 */
-    *out_reason = task.reason;
-    memset(&task, 0, sizeof task);
-    return 0;
-}
+/* 公开销毁入口拒绝仍登记在任务槽里的空间；任务空间只能经 join 的内部回收释放。 */
 int32_t oslab_space_destroy(void *handle)
 {
     if (handle == NULL) return -OSLAB_EINVAL;
-    if (task.present && handle == task.program.space) return -OSLAB_EPERM; /* 任务空间只能 join 回收 */
+    for (unsigned i = 0; i < TASK_SLOTS; i++)
+        if (tasks[i].state != T_FREE && handle == tasks[i].program.space)
+            return -OSLAB_EPERM;
     return space_destroy((Space *)handle);
 }
+
+/* ============================================================================
+ * 实验五/六留下的用户缓冲区读写：write 先整段验权再分批发送，供 task_syscall 调用。
+ * ========================================================================== */
 static int32_t user_range_check(void *space, uint64_t va, uint64_t length, bool to_user)
 {
-    return user_validate((Space *)space, va, length, to_user); /* 只是一行短别名 */
+    return user_validate((Space *)space, va, length, to_user);
 }
 static int64_t task_write(uint64_t fd, uint64_t va, uint64_t count)
 {
     if (fd != 1 && fd != 2) return -OSLAB_EBADF;
-    if (count == 0) return 0;                  /* 0 字节不访问 va */
+    if (count == 0) return 0;
     void *space = task_current_space();
-    int32_t rc = user_range_check(space, va, count, false);   /* 整段先验：-75 回绕，-14 不可读 */
+    int32_t rc = user_range_check(space, va, count, false);
     if (rc != 0) return rc;
     uint8_t buf[128];
     for (uint64_t done = 0; done < count;) {
@@ -803,64 +1132,87 @@ static int64_t task_write(uint64_t fd, uint64_t va, uint64_t count)
         for (uint64_t i = 0; i < n; ++i) oslab_uart_put(buf[i]);
         done += n;
     }
-    return (int64_t)count;                     /* 整段发完才返回 count */
+    return (int64_t)count;
 }
 
-static void return_to_caller(void)
+/* sleep=101：先验请求/余量地址和数值，向上取整到 100 ns 的拍数后登记绝对期限。 */
+static int64_t task_sleep(struct frame *f)
 {
-    task.current = false;                      /* 回到内核后不再属于当前任务 */
-    oslab_space_activate(NULL);                 /* 切回启动页表（内核高半区映射相同） */
-    oslab_task_switch(&task.context, &caller);  /* 保存任务内核现场，恢复 run_once 调用者 */
-}
-static void task_yield_current(void) { return_to_caller(); } /* 保留现场，下次从切出的地方继续 */
-static _Noreturn void task_exit_current(int32_t status, uint32_t reason)
-{
-    task.status = status;                      /* 先写终态，join 才能在调用者栈上回收 */
-    task.reason = reason;
-    task.exited = true;
-    return_to_caller();
-    fatal("exited task resumed");               /* 已退出的任务不应再被调度 */
-}
-int32_t oslab_task_run_once(void)
-{
-    if (!task.present || task.current || task.exited) return -OSLAB_EBUSY;
-    task.current = true;                        /* 任务已被选中 */
-    oslab_space_activate(task.program.space);   /* 任务拿 CPU 时切它的根表 */
-    oslab_task_switch(&caller, &task.context);  /* 保存 caller；恢复任务，返回 0 时已切回 */
+    void *space = task_current_space();
+    struct oslab_timespec req;
+    int64_t rc = oslab_space_copy_in(space, &req, f->x[10], sizeof req);
+    if (rc < 0) return rc;
+    /* 基础版没有会打断睡眠的调用：非空余量只先验 16 字节可写，正常醒来不写回。 */
+    if (f->x[11] != 0 &&
+        (rc = user_range_check(space, f->x[11], sizeof req, true)) != 0)
+        return rc;
+    if (req.seconds < 0 || req.nanoseconds < 0 || req.nanoseconds > 999999999)
+        return -OSLAB_EINVAL;
+    if (req.seconds == 0 && req.nanoseconds == 0) return 0; /* 零时长立即成功 */
+    uint64_t sec = (uint64_t)req.seconds, ns = (uint64_t)req.nanoseconds;
+    uint64_t fraction = (ns + 99) / 100; /* 不足一拍向上取整，不能早醒 */
+    if (sec > (UINT64_MAX - fraction) / UINT64_C(10000000)) return -OSLAB_EOVERFLOW;
+    uint64_t duration = sec * UINT64_C(10000000) + fraction, now = read_time();
+    if (duration >= (UINT64_C(1) << 63) || now > UINT64_MAX - duration)
+        return -OSLAB_EOVERFLOW;
+    /* 先离开就绪队列，等时钟按绝对期限唤醒；返回后本次 sleep 即成功。 */
+    block(T_SLEEPING, now + duration);
     return 0;
 }
-int32_t oslab_task_run(void)
+
+/* read=63：只允许当前 stdin owner 读 fd 0，每次最多交付一个字节，无数据就等待。 */
+static int64_t read_input(uint64_t fd, uint64_t address, uint64_t count)
 {
-    if (!task.present || task.current || task.exited) return -OSLAB_EBUSY;
-    while (!task.exited) {                      /* yield 仅一回合；持续跑到任务退出 */
-        int32_t rc = oslab_task_run_once();
-        if (rc != 0) return rc;
+    if (fd != 0 || stdin_owner != task_current_id()) return -OSLAB_EBADF;
+    if (count == 0) return 0;
+    uint64_t generation = stdin_generation; /* 在第一次可能阻塞前记住归属代次 */
+    for (;;) {
+        int rc = user_range_check(task_current_space(), address, count, true);
+        if (rc != 0) return rc;             /* 先验完整目的区，失败不消费任何字节 */
+        if (input_byte < 0) input_byte = oslab_uart_try_get();
+        if (input_byte >= 0) {
+            uint8_t byte = (uint8_t)input_byte; /* 0x00 也是有效数据 */
+            int64_t n = oslab_space_copy_out(task_current_space(), address, &byte, 1);
+            if (n < 0) return n;
+            input_byte = -1;                /* 交给用户后，才清掉内核暂存 */
+            return 1;                       /* 短读：不补 NUL，也不等填满 count */
+        }
+        /* 无字节才让出；时钟会轮询 UART。醒来后 owner 易主则旧请求必须结束。 */
+        block(T_WAIT_INPUT, 0);
+        if (generation != stdin_generation) return -OSLAB_EBADF;
     }
-    return 0;
 }
+
+/* 任务 ecall 的统一出口；切换/退出前只推进一次 sepc，恢复后从 ecall 后继续。 */
 static void task_syscall(struct frame *f)
 {
     uint64_t number = f->x[17];
     int64_t result = 0;
-    f->sepc += 4;                               /* 在切换/退出前只加一次，恢复后从 ecall 后继续 */
+    f->sepc += 4;
     switch (number) {
     case OSLAB_SYS_EXIT:
-        task_exit_current((uint8_t)f->x[10], 1); /* 不返回；reason=1，状态低 8 位 */
+        task_exit_current((uint8_t)f->x[10], 1);   /* 不返回；reason=1，状态低 8 位 */
     case OSLAB_SYS_WRITE:
-        result = task_write(f->x[10], f->x[11], f->x[12]); /* 复用实验五整段验权+分批发送 */
+        result = task_write(f->x[10], f->x[11], f->x[12]);
         break;
     case OSLAB_SYS_BRK:
-        result = (int64_t)oslab_space_brk(task_current_space(), f->x[10]); /* 返回实际堆尾 */
+        result = (int64_t)oslab_space_brk(task_current_space(), f->x[10]);
         break;
     case OSLAB_SYS_YIELD:
-        result = 0;                             /* 下次恢复后用户读到 a0=0 */
+        result = 0;                                /* 再次轮到本任务时用户读到的 a0 */
+        break;
+    case OSLAB_SYS_READ:
+        result = read_input(f->x[10], f->x[11], f->x[12]);
+        break;
+    case OSLAB_SYS_SLEEP:
+        result = task_sleep(f);
         break;
     default:
         result = -OSLAB_ENOSYS;
         break;
     }
-    f->x[10] = (uint64_t)result;                 /* 结果写回陷阱帧里的用户 a0 */
-    if (number == OSLAB_SYS_YIELD) task_yield_current(); /* 只有 yield 在这里才离开 CPU */
+    f->x[10] = (uint64_t)result;
+    if (number == OSLAB_SYS_YIELD) task_yield_current();  /* 保存现场，排回队尾 */
 }
 
 void dispatch(struct frame *f)
@@ -886,16 +1238,17 @@ void dispatch(struct frame *f)
             return;
         }
     } else if ((f->sstatus & 0x100) && f->scause == CLOCK_TICK) {
-        supervisor_clock();
+        task_timer();                               /* 空闲 wfi 醒来：处理睡眠/输入并重设闹钟 */
         return;
     }
-    /* 由 run_once 切入的任务：不在 execute 中，SPP=0（来自 U），current 为真。 */
-    if (!execution.active && task.current && (f->sstatus & 0x100) == 0) {
-        if (f->scause == 8) { task_syscall(f); return; } /* 任务 ecall 统一走 task_syscall */
-        if ((f->scause >> 63) == 0)                       /* 同步异常（非中断）→ reason=2 */
-            task_exit_current(128 + (int32_t)(f->scause & 255), 2); /* 诊断状态=128+低8位原因码 */
+    /* 由调度器切入的任务：不在 execute 中，SPP=0（来自 U），current>=0。 */
+    if (!execution.active && current >= 0 && (f->sstatus & 0x100) == 0) {
+        if (f->scause == CLOCK_TICK) { task_timer(); return; } /* 不推进 sepc，恢复后继续原指令 */
+        if (f->scause == 8) { task_syscall(f); return; }
+        if ((f->scause >> 63) == 0)
+            task_exit_current(128 + (int32_t)(f->scause & 255), 2);
     }
-    fatal("unhandled trap");                    /* 本章单任务不启用时钟/等待 */
+    fatal("unhandled trap");
 }
 
 __attribute__((noreturn)) void oslab_main(void)
@@ -904,9 +1257,8 @@ __attribute__((noreturn)) void oslab_main(void)
     if (teaching_map_pool() != 0) {
         oslab_printf("map pool failed\n");
     } else {
-        int32_t rc = teaching_run("heap");       /* 先观察 sbrk 两页增长、全零、收缩 */
-        if (rc != 0) oslab_printf("heap: %d\n", rc);
-        oslab_judge_lab_6_testcase();            /* 再跑实验六总验收 */
+        timer_start();                             /* 开启时钟抢占与 U 态读 time */
+        oslab_judge_lab_7_testcase();              /* 7 项，C/Rust 共 14 条记录 */
     }
     oslab_uart_flush();
     (void)oslab_sbi_system_reset(0, 0);
