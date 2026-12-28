@@ -3,6 +3,7 @@
  * 阶段 A 的 S 态 trap_entry 在阶段 B 的步骤 6 被下面这份双态入口替换；
  * 阶段 B 另增 enter_user（步骤 5）和 resume（步骤 7）。
  * 实验五 · 阶段 B：进入无参 ELF 前补 a1=sp+8（argv），a0 仍为 0。
+ * 实验六 · 阶段 B：追加 oslab_task_switch/oslab_task_enter，保存任务内核现场并首次 sret。
  */
 
 /* ============================================================================
@@ -110,5 +111,51 @@ enter_user:                           # a0=satp, a1=entry, a2=sp, a3=T, a4=saved
     sret
 resume:
     ret
+    .option pop
+    .section .note.GNU-stack,"",@progbits
+
+/* ============================================================================
+ * 实验六 · 阶段 B（步骤 3）：单任务 yield 的内核现场切换与首次进入
+ * oslab_task_switch 保存 ra/sp/s0~s11；oslab_task_enter 设置 sscratch/sepc 并 sret。
+ * 本块自带可执行段 .text.task_switch，接在实验五的 trap.S 末尾即可。
+ * ========================================================================== */
+    .section .text.task_switch,"ax",@progbits
+    .option push
+    .option norelax
+    .option norvc
+    .balign 4
+    .globl oslab_task_switch
+oslab_task_switch:
+    sd ra, 0(a0)                    /* old->ra：返回地址（调用后的下一条） */
+    sd sp, 8(a0)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11
+        sd s\n, ((\n + 2) * 8)(a0)
+    .endr
+    ld ra, 0(a1)
+    ld sp, 8(a1)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11
+        ld s\n, ((\n + 2) * 8)(a1)
+    .endr
+    ret                             /* 换到 next 的内核栈后，沿 next->ra 继续 */
+    .balign 4
+    .globl oslab_task_enter
+oslab_task_enter:
+    csrw sscratch, a2               /* U 态陷阱从这张任务内核栈顶开始压 304 字节帧 */
+    csrw sepc, a0
+    li t0, 0x100
+    csrc sstatus, t0                /* SPP=0：sret 去 U */
+    li t0, 0x20
+    csrs sstatus, t0                /* SPIE=1：sret 时 SIE=1 */
+    mv sp, a1                       /* 用户栈 */
+    mv a0, a3                       /* argc=0 */
+    addi a1, sp, 8
+    .irp n,1,3,4,5,6,7,8,9,12,13,14,15
+        mv x\n, zero
+    .endr
+    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        mv x\n, zero
+    .endr
+    fence.i                         /* 新装入的代码对本 hart 的取指可见 */
+    sret
     .option pop
     .section .note.GNU-stack,"",@progbits
