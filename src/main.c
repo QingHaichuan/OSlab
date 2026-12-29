@@ -211,6 +211,8 @@ __attribute__((noreturn)) void oslab_main(void)
         oslab_printf("map pool failed\n");
     } else {
         timer_start();
+        // if (teaching_run("mq-fifo") != 0) oslab_printf("mq-fifo failed\n"); 
+        // if (teaching_run("mq") != 0) oslab_printf("mq failed\n"); 
         oslab_judge_lab_8_testcase();              /* 6 项，C/Rust 共 12 条记录 */
     }
     oslab_uart_flush();
