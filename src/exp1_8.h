@@ -1,12 +1,10 @@
 /**
  * @file
- * @brief 实验一至八的公共代码，供实验九 main.c 直接包含。
+ * @brief 实验一至八的公共代码，以及实验十需要的调度、队列接入点。
  *
  * 串口与内核堆、陷阱与用户态、物理页与 Sv39 地址空间、ELF 装载器、用户堆、
  * 抢占式调度、sleep/read/write、普通消息队列以及退出/等待清理等完整实现都
- * 集中在这里。为实验九在原结构上保留的接口接入点为：task_syscall 把
- * OSLAB_SYS_FILE_* 交给 main.c 的 minifs_syscall 分派；MiniFS 的挂载、查找、
- * 换根及文件操作实现保留在 src/main.c。
+ * 集中在这里。MiniFS 和前台任务的实现由后续章节提供。
  */
 #ifndef OSLAB_EXP1_8_H
 #define OSLAB_EXP1_8_H
@@ -788,6 +786,7 @@ struct context { uint64_t ra, sp, s[12]; };
 struct task {
     uint64_t id, deadline;                  /* deadline 仅在 T_SLEEPING 时有效 */
     enum task_state state;
+    bool auto_reap;  /* spawn 创建的子任务默认自动回收，提前 join 时由内核接管 */
     int32_t status;
     uint32_t reason;
     struct loaded_program program;
@@ -812,7 +811,9 @@ static bool has_input_waiters(void);
 static void task_wake_input(uint64_t id);
 static void task_yield_current(void);
 static void mq_task_exit(uint64_t id);
-/* 实验九接口接入点：task_syscall 通过它把文件系统调用交给 main.c 的 MiniFS 实现。 */
+static void change_stdin_owner(uint64_t id);
+static void complete_foreground(const struct task *child);
+static int64_t spawn_syscall(struct frame *f);
 static int64_t minifs_syscall(struct frame *f);
 
 static void ready_push(unsigned slot)
@@ -852,7 +853,8 @@ static _Noreturn void enter(void)
 
 /* 先找空槽并装载；全部成功才占用槽、分配任务号并入就绪队列。 */
 static int32_t create_common(const uint8_t *elf, uint64_t bytes, uint64_t argc,
-                             const struct oslab_argument *argv, uint64_t *out)
+                             const struct oslab_argument *argv, uint64_t *out,
+                             uint64_t *completion_child)
 {
     unsigned slot = 0;
     while (slot < TASK_SLOTS && tasks[slot].state != T_FREE) slot++;
@@ -869,6 +871,12 @@ static int32_t create_common(const uint8_t *elf, uint64_t bytes, uint64_t argc,
     /* 新任务从未调用过 switch：第一次 ret 跳到 enter，并使用自己的内核栈顶。 */
     t->context = (struct context){ .ra = (uintptr_t)enter,
                                    .sp = (uintptr_t)t->stack + sizeof t->stack };
+    /* 前面的失败路径都不会占用完成队列或转移输入。此处到入队之间不会切换任务。 */
+    if (completion_child != NULL) {
+        *completion_child = t->id;
+        t->auto_reap = true;
+        change_stdin_owner(t->id);
+    }
     ready_push(slot);
     *out = t->id;
     return 0;
@@ -880,14 +888,14 @@ int32_t oslab_task_create_args(const uint8_t *elf, uint64_t elf_bytes, uint64_t 
     *out_task = 0;
     if (elf == NULL || elf_bytes > INT64_MAX || argc < 1 ||
         argc > OSLAB_USER_ARGC_MAX || argv == NULL) return -OSLAB_EINVAL;
-    return create_common(elf, elf_bytes, argc, argv, out_task);
+    return create_common(elf, elf_bytes, argc, argv, out_task, NULL);
 }
 int32_t oslab_task_create(const uint8_t *elf, uint64_t elf_bytes, uint64_t *out_task)
 {
     if (out_task == NULL) return -OSLAB_EINVAL;
     *out_task = 0;
     if (elf == NULL || elf_bytes > INT64_MAX) return -OSLAB_EINVAL;
-    return create_common(elf, elf_bytes, 0, NULL, out_task);  /* 无参：argc=0 */
+    return create_common(elf, elf_bytes, 0, NULL, out_task, NULL);
 }
 
 /* ============================================================================
@@ -1042,6 +1050,14 @@ static void block(enum task_state why, uint64_t deadline)
     tasks[current].deadline = deadline;
     switch_away();
 }
+/* 只有切回调度器栈和启动页表后，才能归还退出任务的页和栈槽。 */
+static int32_t reap_task(struct task *t)
+{
+    int32_t rc = space_destroy((Space *)t->program.space);
+    if (!rc) memset(t, 0, sizeof *t);
+    return rc;
+}
+
 /* 只能在调度器上下文调用；没有就绪任务时，有阻塞任务就 wfi 等事件，否则结束。 */
 static int run_scheduler(bool once)
 {
@@ -1063,6 +1079,10 @@ static int run_scheduler(bool once)
         if ((sie & UINT64_C(32)) != 0) new_quantum();  /* 仅在开启 STIE 后启用时间片 */
         /* 切到任务栈；它让出、阻塞、被抢占或退出后才回到这一行。 */
         oslab_task_switch(&sched_context, &tasks[slot].context);
+        if (tasks[slot].state == T_EXITED && tasks[slot].auto_reap) {
+            int32_t rc = reap_task(&tasks[slot]);
+            if (rc) return rc;
+        }
         if (once) break;
     }
     return 0;
@@ -1077,8 +1097,7 @@ static _Noreturn void task_exit_current(int32_t status, uint32_t reason)
     t->status = status;
     t->reason = reason;
     t->state = T_EXITED;
-    /* 退出者若拥有 stdin，先撤归属并换代，让旧 read 不能继续消费。 */
-    if (stdin_owner == t->id) change_stdin_owner(0);
+    complete_foreground(t);  /* 先交还输入，再把退出结果独立保存到队列里 */
     mq_task_exit(t->id);                       /* 删除自己拥有的队列并清理等待名单 */
     switch_away();
     fatal("exited task resumed");
@@ -1088,18 +1107,16 @@ int32_t oslab_task_join(uint64_t task_id, int32_t *out_status, uint32_t *out_rea
     if (out_status == NULL || out_reason == NULL) return -OSLAB_EINVAL;
     struct task *t = find_slot(task_id);
     if (t == NULL) return -OSLAB_ENOENT;
-    /* 每次只推进一个回合，其他任务可能被调度；目标退出即可结束等待。 */
+    /* S 态已开始等待，调度器就不能抢先回收这个任务。完成通知照常发送。 */
+    t->auto_reap = false;
     while (t->state != T_EXITED) {
         int32_t rc = run_scheduler(true);
         if (rc != 0) return rc;
     }
     int32_t status = t->status;
     uint32_t reason = t->reason;
-    unsigned slot = (unsigned)(t - tasks);
-    /* 直接调实验四内部回收：公开 oslab_space_destroy 会拒绝任务仍持有的空间。 */
-    int32_t rc = space_destroy((Space *)t->program.space);
+    int32_t rc = reap_task(t);
     if (rc != 0) return rc;
-    memset(&tasks[slot], 0, sizeof tasks[slot]);  /* 成功后旧任务号立即失效 */
     *out_status = status;
     *out_reason = reason;
     return 0;
@@ -1112,7 +1129,7 @@ int32_t oslab_task_address_space(uint64_t id, void **out_space)
     *out_space = t->program.space;                 /* 借出，不转移所有权 */
     return 0;
 }
-/* 公开销毁入口拒绝仍登记在任务槽里的空间；任务空间只能经 join 的内部回收释放。 */
+/* 公开销毁入口拒绝仍登记在任务槽里的空间；由调度器或 join 负责回收任务空间。 */
 int32_t oslab_space_destroy(void *handle)
 {
     if (handle == NULL) return -OSLAB_EINVAL;
@@ -1210,6 +1227,7 @@ struct queue_slot {
     uint32_t generation;    /* 0=从未使用；每次成功分配前 +1，首次为 1 */
     bool active;            /* 槽内是否有一条有效队列 */
     uint64_t owner;         /* 创建者任务号；0 为内核 */
+    uint64_t child;         /* 非零表示已预约，直到通知被成功领取或队列被删除 */
     struct oslab_mq_record records[MQ_RECORDS];
     unsigned head, count;   /* 下一次读的位置、当前条数（0..16） */
     uint64_t waiters[TASK_SLOTS];  /* 等待接收的任务号，按登记顺序；上限是任务槽数 */
@@ -1245,6 +1263,7 @@ int32_t oslab_mq_create(uint64_t owner, uint64_t *out)
         q->generation++;
         q->active = true;
         q->owner = owner;
+        q->child = 0;
         q->head = q->count = q->waiter_count = 0;
         *out = queue_id(i);
         return 0;
@@ -1273,6 +1292,10 @@ static int destroy_queue(uint64_t owner, uint64_t id)
     uint64_t waiters[TASK_SLOTS];
     unsigned n = q->waiter_count;
     memcpy(waiters, q->waiters, n * sizeof(waiters[0]));
+    /* 主动删队列归还输入。若是父任务退出触发清理，则子任务继续持有输入。 */
+    if (q->child && stdin_owner == q->child && task_live(owner))
+        change_stdin_owner(owner);
+    q->child = 0;
     q->active = false;
     q->owner = 0;
     q->head = q->count = q->waiter_count = 0;
@@ -1284,6 +1307,22 @@ int32_t oslab_mq_destroy(uint64_t owner, uint64_t id)
     if (owner != 0 && !task_live(owner)) return -OSLAB_EINVAL;
     return destroy_queue(owner, id);
 }
+/* 两种记录共用入队和唤醒逻辑。普通消息先检查容量，完成通知独占空队列。 */
+static void push_record(struct queue_slot *q, const struct oslab_mq_record *rec)
+{
+    /* 环形数组的新尾下标；队首下标只在接收成功后前进。 */
+    unsigned tail = (q->head + q->count) % MQ_RECORDS;
+    q->records[tail] = *rec;
+    q->count++;
+    /* 记录已入队，再摘下队头的一个等待者并唤醒；只移走这一人。 */
+    if (q->waiter_count != 0) {
+        uint64_t waiter = q->waiters[0];
+        q->waiter_count--;
+        memmove(q->waiters, q->waiters + 1, q->waiter_count * sizeof(q->waiters[0]));
+        task_wake_queue(waiter);
+    }
+}
+
 static int enqueue_message(unsigned slot, uint64_t source,
                            const struct oslab_mq_message *msg)
 {
@@ -1300,17 +1339,7 @@ static int enqueue_message(unsigned slot, uint64_t source,
     rec.payload_length = msg->payload_length;
     rec.source_task_id = source;
     memcpy(rec.payload, msg->payload, sizeof rec.payload);
-    /* 环形数组的新尾下标；队首下标只在接收成功后前进。 */
-    unsigned tail = (q->head + q->count) % MQ_RECORDS;
-    q->records[tail] = rec;
-    q->count++;
-    /* 记录已入队，再摘下队头的一个等待者并唤醒；只移走这一人。 */
-    if (q->waiter_count != 0) {
-        uint64_t waiter = q->waiters[0];
-        q->waiter_count--;
-        memmove(q->waiters, q->waiters + 1, q->waiter_count * sizeof(q->waiters[0]));
-        task_wake_queue(waiter);
-    }
+    push_record(q, &rec);
     return 0;
 }
 int32_t oslab_mq_send(uint64_t source, uint64_t id,
@@ -1320,6 +1349,7 @@ int32_t oslab_mq_send(uint64_t source, uint64_t id,
     unsigned slot;
     int rc = queue_lookup(id, &slot);
     if (rc != 0) return rc;
+    if (queues[slot].child) return -OSLAB_EBUSY;
     return enqueue_message(slot, source, msg);
 }
 /* 先查队列号并验证完整 96 字节目的区；有记录则复制成功才出队，否则登记等待。 */
@@ -1338,6 +1368,9 @@ static int64_t receive_record(uint64_t receiver, uint64_t id, uint64_t user_va)
                                               &q->records[q->head],
                                               sizeof(struct oslab_mq_record));
             if (n < 0) return n;                /* 复制失败，队首和条数都不动 */
+            /* 复制失败必须保留原记录和预约，父任务可换个缓冲区重试。 */
+            if (q->records[q->head].kind == OSLAB_MQ_RECORD_KIND_TASK_COMPLETION)
+                q->child = 0;
             q->head = (q->head + 1) % MQ_RECORDS;
             q->count--;
             return 0;
@@ -1366,6 +1399,7 @@ static int64_t mq_syscall(struct frame *f)
     case OSLAB_SYS_MQ_SEND: {
         rc = queue_lookup(id, &slot);          /* 先查号，再验证用户指针 */
         if (rc != 0) return rc;
+        if (queues[slot].child) return -OSLAB_EBUSY;
         struct oslab_mq_message msg;
         int64_t n = oslab_space_copy_in(task_current_space(), &msg, va, sizeof msg);
         if (n < 0) return n;
@@ -1422,7 +1456,10 @@ static void task_syscall(struct frame *f)
     case OSLAB_SYS_MQ_DESTROY:
         result = mq_syscall(f);
         break;
-    /* 实验九接口接入点：文件系统调用统一交给 main.c 的 minifs_syscall 分派。 */
+    case OSLAB_SYS_SPAWN:
+        result = spawn_syscall(f);
+        break;
+    /* 文件操作交给 MiniFS。 */
     case OSLAB_SYS_FILE_CREATE:
     case OSLAB_SYS_FILE_DELETE:
     case OSLAB_SYS_FILE_READ:

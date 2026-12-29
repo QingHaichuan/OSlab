@@ -1,117 +1,28 @@
-# C 内核工程
+# 实验十 · 从 Shell 启动前台程序
 
-## 实验九 · exp9-refactor
+本分支基于 `exp9-refactor`。在课程 Ubuntu 的工程目录执行 `make build && make judge`，选择整个实验十。要看普通串口输出可以执行 `make run`，改源码或换工程之后先重新构建。
 
-在装有完整课程包的 Ubuntu 中，进入本分支的工程目录，依次执行以下命令。
+两种启动方式都先调用实验十测试入口。自动测试期间由课程工具发送输入，不要抢先敲键。看到 **[实验十] 手动演示开始** 后，再等真正的 `oslab>` 提示符。参考指导书正文第 258、267–271 页。
 
-```sh
-make build && make run
-make judge
-```
+## 手动演示
 
-第一轮看串口，第二轮在判题菜单选择整个实验九。当前分支把指导书的几次演示合在一次挂载中，运行结束后自动关机。
+课程盘挂载后先运行 files。它会写入、读回、删除并重建 notes。前面看到删除后读 -2 是预期现象。下列命令在同一次启动中依次输入，每次等提示符回来。
 
-| 指导书 | 观察内容 |
+| 操作 | 预期现象 |
 | --- | --- |
-| 图 182 | 挂载、查找 cat、输出实际长度和文件头。原始课程镜像中为 9912 字节和 `7f 45 4c 46`。 |
-| 图 187 | files-rw 创建并读回 notes，随后 cat-notes 再读一次。两次正文分别来自两个任务。 |
-| 图 189 | stat-notes 查询长度，ls 列目录，rename-notes 改名，再次 ls 可看到 `19 notes` 变成 `19 hello.txt`。 |
-| 图 186 | 改名腾出 notes 这个名字后，再运行 files。删除后读取得到 -2，重建后读回 19 字节，最后卸载。 |
-| 图 188、190 | 卸载后依次运行基础组和选做组。目标分别为 35/35 和 11/11。基础组已经包含 26 项挂载测试。 |
+| 只按回车 | 空行后再次提示 |
+| `notes` | shell 报 invalid ELF，返回 -8，没有子任务 |
+| `cat` | 出现 usage，程序自行退出，状态 2 |
+| `cat notes` | 输出 Hello from MiniFS! |
+| `rm notes` | 删除成功时没有正文 |
+| `cat notes` | cat 报 file not found。程序已成功启动，退出状态为 1 |
+| `notes` | shell 报 program not found，返回 -2 |
+| `exit` | 查看 shell reason=1 status=0，等待 QEMU 退出 |
 
-教学演示的入口在 [src/main.c](src/main.c) 的 `demo_minifs`。单个教学程序失败时会打印对应名称和返回值，跳过后续演示并尝试卸载。判题用例使用各自的测试镜像。
+## 自动检查和源码
 
-## 原始工程说明 · 实验零
+目标是程序入口和标准输入 2 项、spawn 6 项、完成通知 2 项。每项有 C 与 Rust 两条记录。判题要等关机后核对最终 **PASS 10、20/20**。这里的数字是验收目标。
 
-打开 [src/main.c](src/main.c)，找到 `oslab_main`。先别改代码。在这个 README 所在的目录打开终端，依次运行
-
-```sh
-make build && make run
-```
-
-看到 `[框架启动 10]` 后，终端会停下来。看看入口的最后一行。处理器在循环里执行 `wfi` 等待事件。回到启动它的终端按 Ctrl+C。
-如果看见 `原因=interrupted`，随后 `make` 报 `Error 130`，说明这次是手动停止的。再找到终端上“原始输出”指向的文件，就做完了指导书里实验零的启动练习。
-
-## 实验一第一次判题
-
-指导书的串口一章从打印 `Hello,World!` 开始。先写好 `oslab_uart_put`、`oslab_uart_try_get` 和 `oslab_uart_flush`，再把下列代码放到 `oslab_main` 开头，保留原来的等待语句。
-
-```c
-oslab_judge_lab_1_testcase();
-oslab_printf("UART done\n");
-oslab_uart_flush();
-(void)oslab_sbi_system_reset(0, 0);
-```
-
-保存源码，重新构建，等这次构建成功再启动评判。
-
-```sh
-make build && make judge
-```
-
-按 → 展开 `all`，按 ↓ 移到实验一，回车。六个用例会依次检查发送和接收，所需字母由测试提供。
-测试函数返回后，我们再让固件关机。这次等它自行结束，看看有没有 `PASS 6` 和 `记录 6/6`。
-菜单决定报告哪些结果，入口里的函数调用决定运行哪些用例。选了却没调用时，会看到 `NOT_RUN`。
-
-想只看一项，在实验一上按 → 展开。想取消，用 Esc。新实验要先准备好对应功能，用法见[实验任务书](../../docs/lab-requirements.pdf)。
-[公开用例说明](../../labs/README.md)介绍怎样看长输出、阶段缺失和选做结果。
-
-## 改过代码，为什么输出没变
-
-`make run`、`make judge` 和 `make debug` 直接运行 `/tmp/oslab/kernel.elf`。
-三个命令默认只用终端。实验十二手动试图形和键盘，用 `make run display=1`。评测或调试时也可以加 `display=1`。直接运行工具脚本时写 `--display=1`。
-这个文件由最近一次成功的构建更新，C、Rust 和两套完整参考工程共用它。
-改代码、切换工程或重启虚拟机后，先在当前目录执行 `make build`。
-
-本次构建失败、本地 `build/kernel.elf` 缺失或与共用文件不同时，`make run`、`make judge` 和 `make debug` 都会停在启动之前。修正错误，在当前目录重新执行 `make build`。旧的运行记录仍在。
-两份文件相同也只能说明上次构建成功，不能说明刚保存的修改已经编译。需要看完整命令时，在末尾加 `V=1`。
-
-| 我想看什么 | 从哪里找 |
-| --- | --- |
-| 函数地址和对应指令 | `build/kernel.map` 和 `build/kernel.dis` |
-| 一个函数在栈上要用多少字节 | `src/main.c` 对应 `build/obj/src/main.c.su`。`static` 表示该函数的用量已知，调用它的函数和它调用的函数还要另外算。 |
-| 启动时映射的虚拟地址、物理地址和权限 | `build/page_table_map.S`，先找串口对应的 `uart-mmio`。 |
-| 这次运行的文件、SHA-256、QEMU 参数和退出原因 | `build/launch-*/launch.json` |
-| 完整的串口字节 | 同一目录的 `uart.log`。终端里要逐条显示，用 `make judge V=1`。 |
-| 每次调用和最终判定 | 同一目录的 `records.jsonl` 和 `summary.json` |
-
-每次启动都会建立新目录。`make clean` 清理本地编译产物，保留 `build/launch-*` 和共用 ELF。
-准备提交时把引用的运行目录另外保存好。要把这个工程移出去写，可以复制整个 `c-kernel`，保留 `~/oslab` 中的教材、固件和测试输入。
-
-## 在哪里接着写
-
-进入 `oslab_main` 时，处理器在 S 态，已启用 Sv39，正式栈和 16 MiB 内核堆已经可用，S 态中断仍关闭。
-启动顺序见 [boot/start.S](boot/start.S)，各段的地址见 [kernel.ld](kernel.ld)。
-自己的内核放在 `src/`。构建脚本会编译其中的 `.c` 和 `.S` 文件。跨文件调用要在头文件里声明函数，C 的类型和参数顺序要与声明保持一致。
-
-| 要找的内容 | 文件 |
-| --- | --- |
-| 入口、串口、内核堆、SBI 和 `memset` | [framework.h](include/oslab/framework.h) |
-| 机器地址、内存范围、计时频率 | [platform.h](include/oslab/platform.h) |
-| 实验入口和课程输入 | [lab_api.h](include/oslab/lab_api.h)、[judge.h](include/oslab/judge.h) |
-| 调用号、错误码、用户与内核共用的数据布局 | [abi.h](include/oslab/abi.h) |
-| 用户程序的退出结果、页表和地址空间 | [user-entry.h](include/oslab/user-entry.h)、[memory.h](include/oslab/memory.h) |
-| 任务、消息队列和文件系统 | [core-services.h](include/oslab/core-services.h) |
-| 显卡、键盘与 DMA | [graphics.h](include/oslab/graphics.h)、[lib/virtio](lib/virtio/) |
-
-`lib/uart/` 的格式化输出和读行函数要用到我们写的串口驱动。`lib/sbi/` 封装固件调用。
-`lib/heap/` 已提供分配和释放函数，普通物理页的管理从实验四开始自己实现。
-
-### 课程输入的地址
-
-| 内容 | 物理起点 | 内核虚拟起点 | 预留空间与已用区的权限 |
-| --- | --- | --- | --- |
-| MiniFS 镜像 | `0x83023000` | `0xffffffc003023000` | 36 MiB，读写 |
-| 公开测试代码和常量 | `0x85423000` | `0xffffffc005423000` | 4 MiB，读、执行 |
-| 课程输入目录 | `0x85823000` | `0xffffffc005823000` | 8 MiB，只读 |
-
-链接脚本里的 `start` 和 `end` 限定预留空间，`used_end` 指向已用区末尾之后的第一个字节。挂载镜像时用 `__ramdisk_used_end - __ramdisk_start` 求长度。分配物理页时要排除整个预留区。
-
-输入目录里有多个文件，包含刻意损坏的测试数据。用 `oslab_course_input_count`、`oslab_course_input_name` 和 `oslab_course_input_size` 查名称与长度。
-`oslab_course_input_copy` 把一个文件复制到可写缓冲区，成功返回字节数，名称不存在或容量不足返回 -1。拿到字节后，还要由自己写的程序校验、解析和装载。
-
-## 想在入口处停下来看
-
-先构建。在第一个终端里执行 `make debug`，留着这个窗口。另开一个终端，进入同一工程，执行 `make gdb`。
-在 `oslab_main` 停下后，用 `info registers pc sp gp` 看寄存器，用 `x/8i $pc` 看接下来的指令。
-结束时依次输入 `detach` 和 `quit`，再回到第一个终端按 Ctrl+C。公开测试不需要 GDB。
+- [src/main.c](src/main.c) 复制并校验用户参数，检查队列预约，装载前台任务，发送完成记录，启动交互式 Shell。
+- [src/exp1_8.h](src/exp1_8.h) 在创建成功后转交输入，切离任务栈后自动回收，接收成功才解除预约。查看 create_common、run_scheduler、task_exit_current、oslab_task_join、destroy_queue、receive_record 和 task_syscall。
+- [src/exp1_9.h](src/exp1_9.h) 保留 MiniFS 查找、读写、列目录、查询和改名。实验九的独立演示及判题留在原分支。
