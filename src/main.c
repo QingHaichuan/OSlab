@@ -594,7 +594,9 @@ __attribute__((noreturn)) void oslab_main(void)
         oslab_printf("map pool failed\n");
     } else {
         timer_start();                             /* 开启时钟抢占与 U 态读 time */
+        // if (teaching_run("read") != 0) oslab_printf("read failed\n"); 
         oslab_judge_lab_7_testcase();              /* 7 项，C/Rust 共 14 条记录 */
+        oslab_judge_lab_4_testcase();
     }
     oslab_uart_flush();
     (void)oslab_sbi_system_reset(0, 0);
