@@ -815,6 +815,7 @@ static void change_stdin_owner(uint64_t id);
 static void complete_foreground(const struct task *child);
 static int64_t spawn_syscall(struct frame *f);
 static int64_t minifs_syscall(struct frame *f);
+static int64_t graphics_syscall(const struct frame *f);
 
 static void ready_push(unsigned slot)
 {
@@ -1458,6 +1459,10 @@ static void task_syscall(struct frame *f)
         break;
     case OSLAB_SYS_SPAWN:
         result = spawn_syscall(f);
+        break;
+    case OSLAB_SYS_DISPLAY_SUBMIT:  /* 1033：提交完整的 BGRA 帧 */
+    case OSLAB_SYS_INPUT_READ:      /* 1034：非阻塞地领取完整键盘事件组 */
+        result = graphics_syscall(f);
         break;
     /* 文件操作交给 MiniFS。 */
     case OSLAB_SYS_FILE_CREATE:

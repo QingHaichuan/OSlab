@@ -1,83 +1,70 @@
-# 实验十一 · 在同一个 Shell 里运行应用
+# 实验十二 · 图形显示、键盘与 mGBA
 
-本分支继承 `exp10-refactor`，底层来自 `exp9-refactor`。按指导书正文第 292–293 页把测试入口换成实验十一。实验十的 10 项请在实验十分支单独验收。
+从 `exp11-refactor` 接续。根据指导书正文第 303–348 页和任务书第 96–104 页，默认构建运行实验十二全部 18 项。中间演示有独立构建选项，不需要来回注释代码。
 
-## 启动和结束
+## 先跑整章
 
-在课程 Ubuntu 的内核工程目录执行 `make build && make judge`，菜单选整个实验十一。需要原始串口时用 `make judge V=1`。只演示时可执行 `make build && make run`。两种启动方式都会执行内核里保留的自动测试，长跑阶段请耐心等待。
+在课程 Ubuntu 的 C 内核工程目录执行以下命令，菜单选 **实验十二**。
 
-**不要在第一个 oslab> 输入命令。** 自动测试会自行输入。看到 **[实验十一] 手动演示开始** 后，等下一个 `oslab>` 再操作。终端至少留 30 行、30 列。只想看判题汇总时，在这里输入 `exit` 并回车。正常退出可见 `shell reason=1 status=0`，随后关机。以下数字和输出都是核对目标。
-
-## 演示一 · 从输入按键到读回文件
-
-本次不运行实验十的 files。第一次打开 notes 会创建空文件。每条 Shell 命令和冒号命令都要按回车。插入模式中只在明确要求换行时按回车。
-
-| 操作顺序 | 看屏幕、讲原因 |
-| --- | --- |
-| `editor notes` → 按 `i` → 输入 `Hi` → 直接按 Esc → `:wq` → `cat notes` | `Hioslab>`。文件只有两个字节，紧跟的提示符由 Shell 打印。 |
-| 再次 `editor notes` → `$` → `a` → 输入 `!` → **按一次回车** → Esc → `:wq` → `cat notes` | `Hi!` 独占一行。用 `hexdump notes` 核对 `48 69 21 0a`，最后一个字节是 LF。 |
-| `editor notes` → `i` → 输入 `X` → Esc → `:q` → `:q!` → `cat notes` | 有修改时普通退出会提醒。强制退出丢弃修改，读回仍是原来的四个字节。 |
-| `editor blank` → `:q` → `cat blank` → `rm blank` | 空文件存在，cat 没有正文。 |
-| `notes` → `cat notes` → `rm notes` → `cat notes` → `notes` | 先是无效 ELF（-8），随后 cat 正常读回。删除后 cat 自己报文件不存在。最后 Shell 找不到程序（-2）。每次都应重新出现提示符。 |
-
-## 演示二 · 同一份内容交给不同程序
-
-接上一步，再用 `editor notes` 保存无换行的 `Hi`。按以下次序逐条执行。
-
-```text
-cat notes
-wc notes
-hexdump notes
-cp notes bak
-grep Hi bak
-head -n 1 bak
-touch empty
-wc empty
-echo hello kernel
-calc 6 x 7
-hexdump -n 16 cat
-stat bak
-mv bak saved
-ls -l
-cat saved
-mv saved notes
-stat saved
+```bash
+make build
+make judge display=1
 ```
 
-- `wc notes` 应为 0 个换行、1 个词、2 个字节，十六进制是 `48 69`。grep 会补换行，head 保留原样。空文件三个计数全是 0。
-- 乘法得到 42，cat 的 ELF 文件以 `7f 45 4c 46` 开头。第一次改名成功，第二次目标 notes 已存在，saved 仍能查询到 2 字节。
-- 选做编辑键（第 298–299 页）：`editor draft` 后按 i，输入 A、Tab、B，Esc 后 `:w` 保存并留在编辑器。B 显示在第 5 列，文件里排第 3 字节。用 `:q` 退出，`hexdump draft` 看 `41 09 42`。
+可以用 `make judge` 无窗口评测，也可以用 `make judge display=1 V=1` 查看原始串口。工具会自动按键、截屏，测试过程中不要手动输入。**最后直接关机，不等 Shell，不用输入 exit。** 下列结果是指导书的核对目标，实际结果以当次终端汇总和 `build/launch-<数字>/` 为准。
 
-## 演示三 · 选做应用
+| 组别 | 项数 | 中间现象和检查重点 |
+| --- | ---: | --- |
+| DMA-01、02 | 2 | 4097 字节跨两页，按 8192 对齐。旧租约失效，固定期间不能释放。耗尽普通页后提交失败，归还页后重试成功。 |
+| FRAME-05 至 12 | 8 | 格式、长度或尺寸错误返回 -22。保护区和跨页缺页返回 -14，地址回绕返回 -75。先前的蓝图应保留。 |
+| FRAME-01 至 04、INPUT-01 至 03 | 7 | 纯蓝、棋盘格、最小尺寸补边、1280 × 720 四色边框。空读不改缓冲区，短按 A 成组交付，溢出后能继续接收。 |
+| MGBA-01 | 1 | 测试自带课程镜像和 `course-test.gba`。第 16、32、48 帧依次为蓝、红、蓝，第 50 帧后退出。 |
+| **整章** | **18** | **PASS 18，记录 18/18**。检查最后两项 `graphics.input.overflow-recover` 和 `graphics.mgba.rom-load-display-input`。 |
 
-挂载后用课程的 install-play 安装 play，只占用本次内存镜像中的一个空槽。输入 `play note hello kernel` 后用 `cat play-note` 读回。运行 `play quiz`，按题目回答或输入 q 回车。试 `play count 3`。输入 `exit` 后重新 `make run`，play 会重新安装，上次的 play-note 已消失。
+## 现场逐步演示
 
-以下每次都先在 Shell 中 `exit`，回到 **Ubuntu 内核工程目录** 后再构建。选做应用沿用课程的构建工具，独立于内核和基础验收。C 应用切换源码时加 `-B` 强制重新链接。
+`demo` 在 **make build** 时选择，`display=1` 在启动时选择。每行都是独立的一次开机。想重复刚才的手动演示，直接执行 `make run display=1` 即可。切回判题时重新执行不带 demo 的 `make build`。
 
-| Ubuntu 命令 | 手动 Shell 里做什么 |
-| --- | --- |
-| `make -B build app=c && make run` | 课程原版 myapp 模板。分别试 `myapp SDU`、`myapp`，看 Hello, SDU! 和 Hello, world! |
-| `make -B build app=c LOCAL_SOURCES="$PWD/examples/note.c" && make run` | 用本分支的 [便签程序](examples/note.c) 代替模板源文件，不覆盖原模板。依次试 `myapp Hi`、`cat notes`、`wc notes`、`hexdump notes`、`myapp Bye`、`cat notes`、`myapp`。 |
-| `make build app=lamps && make run` | 输入 `lamps`，同一灯号按两次看状态恢复。输入 q 回车，再试 `echo hello` 检查键盘是否回到 Shell。 |
-| `make build && make judge` | 回到不带自选应用的课程镜像，选择实验十一。 |
-
-便签演示从新启动且没有 notes 的镜像开始。第一次保存应打印 `saved notes`，第二次提示 `notes exists`，文件仍是 Hi。不给单词则打印 `usage: myapp WORD`，返回 2。
-
-## 验收时保留哪些记录
-
-| 官方分组 | 用例 / 记录 | 重点核对 |
+| 步骤 | 在 Ubuntu 终端执行 | 看哪里，怎么退出 |
 | --- | --- | --- |
-| shell_file | 1 / 3 | 文件读写、编辑模式和滚屏、102400 字节容量边界 |
-| shell_recovery | 4 / 4 | -2、-8、-12 三种启动失败可恢复。子任务异常完成通知为 reason=2、status=-1 |
-| concurrency | 1 / 1 | C 忙循环计数增长，Rust 被唤醒并输出，两个任务同虚拟地址的数据相互独立 |
-| lifecycle | 5 / 18 | 先退出或先接收、重复启动、删队列、父任务先退出、资源回收 |
-| soak | 5 / 5 | 4 个 C 和 4 个 Rust 父任务各启动 256 次，前后空闲页、队列和任务槽数量相同，回收 Shell 后可取回 40925 页 |
+| 1. 扫描窗口 | `make build demo=mmio && make run` | 看 slot 0–7，各读 magic、version、id。课程平台有一台 16 号 GPU 和两台 18 号输入设备。扫描后关机。 |
+| 2. 单测 DMA | `make build demo=dma && make judge` | 菜单只选实验十二的 DMA-01。检查偏移 4096 可访问，4097 越界。此构建只调用这一项。 |
+| 3. 内核画图 | `make build demo=draw && make run display=1` | 80 × 48 蓝底，右上方一个 16 × 16 黄块。串口看 `start=0`、`draw=0`，在串口按回车，看 `stop=0`。 |
+| 4. 用户提交 | `make build demo=frame && make run display=1` | 用户程序提交 64 × 64 蓝帧，把原数组改红后退出。窗口保持蓝色，显卡使用自己的副本。回串口按回车。 |
+| 5. 短按 A | `make build demo=keys && make run display=1` | 等串口显示首次读取记录数，再点击 **QEMU 窗口**，轻按英文 A 并松开。程序结束后回串口按回车。 |
+| 6. 交互应用 | `make build demo=shell && make run display=1` | 在 **串口终端** 等 `oslab>`，按下文操作。第一帧之前图形窗口可能显示 Display output is not active。 |
 
-退出后核对 **PASS 16、31/31**，保留本次 `build/launch-<数字>/`。测试用的缺页、异常程序和压力输入均由课程测试提供，不需要在手动 Shell 里伪造。
+### 单独复查指导书中的测试
 
-## 代码位置
+例如执行 `make build demo=press && make judge display=1`，只在菜单里选 INPUT-02。菜单只筛选要核对的记录，运行哪个测试由编译时的入口决定。若单项构建后选整章，其余项会显示 NOT_RUN。
 
-- [src/main.c](src/main.c) 保留初始化，先运行实验十一全部测试，再挂载、安装 play、启动交互 Shell 并卸载关机。
-- [src/exp1_10.h](src/exp1_10.h) 沿用实验十的参数复制、前台启动、完成通知和 Shell 入口。
-- [src/exp1_8.h](src/exp1_8.h) 处理调度、标准输入所有权、消息队列和任务回收。[src/exp1_9.h](src/exp1_9.h) 实现 MiniFS 的读写、目录、查询和改名。
-- editor、cat、wc 等来自课程盘，按键和文件内容由用户程序实际处理。
+| 构建选项 | 只选这一项 | 核对重点 |
+| --- | --- | --- |
+| `demo=dma` | DMA-01 | 对齐、地址翻译和内存耗尽 |
+| `demo=solid` | FRAME-01 | 64 × 64 全蓝，用户修改原图不影响显示 |
+| `demo=minimum` | FRAME-03 | 1 × 1 紫色像素、3 × 20 窄图、20 × 3 扁图按边缘补足 |
+| `demo=empty` | INPUT-01 | 空读期间同伴仍能被唤醒 |
+| `demo=press` | INPUT-02 | 错误地址后仍能读回完整的按下和松开 |
+| `demo=overflow` | INPUT-03 | 溢出标记和后续六条记录 |
+| `demo=mgba` | MGBA-01 | 自动运行课程测试卡带，观察蓝、红、蓝 |
+
+### 讲清键盘输出
+
+- 空读预期为 0，缓冲区未改动为 1。图形键盘与串口分别接收输入。
+- 短按 A，先看 `type=1 code=30 value=1`，再看全零的同步事件 SYN。松开时 value 变成 0，后面也跟一条 SYN。来源是 1，序号连续。四条可以分两次返回。
+- 自动测试声明容量为 1、3、16 时依次收到 0、2、2 条。每次只交付完整的一组。错误地址重试时，队首的按键仍在。
+- 16 次按下再松开占满 64 条，第 17 次按下带 SYN 再来 2 条。溢出记录报告丢弃 66 条。随后松开、按下、松开共读到 6 条。
+
+### 在同一个 Shell 里操作
+
+1. 在串口输入 `play move`。点击图形窗口，按四次右方向键，让青色方块碰到金色格子。也可以按 Esc 回到 Shell。
+2. 在串口输入 `mgba pokemon.gba --frames 50`。使用课程盘已有文件，运行 50 帧自动返回。这里的手动运行没有自动评测的三次颜色断言。
+3. 输入 `mgba pokemon.gba`，在图形窗口用方向键、Z/X、Enter、Backspace 操作。Esc 退出应用，回到串口。存档需要先在应用内保存，退出时写回本次内存镜像，同一次开机可再次读取。
+4. 在串口输入 `exit`，观察 `shell reason=1 status=0` 和 `session=0 stop=0`，内核卸载镜像并关机。
+
+## 代码怎么找
+
+- [src/main.c](src/main.c) 管理启动次序、各项手动演示与自动验收。整章入口只在键盘初始化之后调用，各用例自行控制显示和测试镜像。
+- [src/devices.h](src/devices.h) 的 `map_devices` 安装只允许内核访问的页表项。`scan_devices` 按设备号和键码 30 区分 GPU、键盘和平板。DMA 与普通页共用分配状态，`dma_find` 核对租约编号和范围，`dma_release` 拒绝归还仍在使用的页。
+- [src/exp1_8.h](src/exp1_8.h) 的 `task_syscall` 按 a7 分派 1033、1034。[src/graphics.h](src/graphics.h) 的 `display_submit` 预检地址、复制整帧后交给驱动，`input_read` 先取完整事件，再验证整个输出容量，写成功后才提交消费。
+- [Makefile](Makefile) 将本次演示选项写入已忽略的 `build/lab12_mode.h`。课程自带的驱动、应用、测试、评分和启动工具保持原样。
