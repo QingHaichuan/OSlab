@@ -1427,6 +1427,9 @@ static void task_syscall(struct frame *f)
     case OSLAB_SYS_FILE_DELETE:
     case OSLAB_SYS_FILE_READ:
     case OSLAB_SYS_FILE_WRITE:
+    case OSLAB_SYS_FILE_NEXT:
+    case OSLAB_SYS_FILE_STAT:
+    case OSLAB_SYS_FILE_RENAME:
         result = minifs_syscall(f);
         break;
     default:

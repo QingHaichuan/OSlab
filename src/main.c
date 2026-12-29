@@ -3,7 +3,7 @@
  * @brief 实验九：MiniFS 挂载、查找、卸载与整文件操作
  *
  * 本文件只保留实验九新增的 MiniFS 镜像校验、挂载/换根/卸载、lookup、文件
- * 创建/删除/读写、minifs_syscall 与实验入口；实验一至八的公共代码通过
+ * 读写与目录操作、教学演示和验收入口；实验一至八的公共代码通过
  * exp1_8.h 引入。实验九在原结构上保留的文件系统调用接入点已在 exp1_8.h
  * 的 task_syscall 处注明。
  */
@@ -211,38 +211,135 @@ static int64_t file_write(void *space, uint8_t *e, uint64_t src, uint64_t n)
     return 0;
 }
 
-/* 用户文件调用顺序：已挂载 → 名称长度 → 复制/字符 → 查找 → 具体操作；错误原样返回。 */
+/* 1035 与 1036 共用 56 字节输出格式。先准备完整副本，不能暴露槽偏移、容量。 */
+static int64_t copy_file_info(void *space, const uint8_t *e, uint64_t dst)
+{
+    struct oslab_file_info info = {
+        .name_length = e[ST_NAME_LEN],
+        .file_length = read_le32(e + ST_FILE_LEN)
+    };
+    memcpy(info.name, e + ST_NAME, info.name_length);
+    int64_t rc = oslab_space_copy_out(space, dst, &info, sizeof info);
+    return rc < 0 ? rc : 0;
+}
+
+static int64_t file_next(void *space, uint64_t cursor, uint64_t dst)
+{
+    if (cursor > fs.count) return -OSLAB_EINVAL;
+    for (uint64_t i = cursor; i < fs.count; ++i) {
+        const uint8_t *e = entry_at(i);
+        if (!e[ST_STATE]) continue;  /* 空文件仍然需要列出。 */
+        int64_t rc = copy_file_info(space, e, dst);
+        return rc < 0 ? rc : (int64_t)(i + 1);
+    }
+    return 0;  /* 到达末尾，无需访问用户输出地址。 */
+}
+
+static int64_t copy_file_name(void *space, uint64_t src, uint64_t n, uint8_t name[48])
+{
+    if (!n) return -OSLAB_EINVAL;
+    if (n > 48) return -OSLAB_ENAMETOOLONG;
+    int64_t rc = oslab_space_copy_in(space, name, src, n);
+    if (rc < 0) return rc;
+    return name_ok(name, n) ? 0 : -OSLAB_EINVAL;
+}
+
+/* 两个名字都通过校验后才查旧名。只改原目录项，满盘也能改名。 */
+static int64_t file_rename(void *space, const uint8_t *name, uint64_t n,
+                           uint64_t new_src, uint64_t new_len)
+{
+    uint8_t new_name[48];
+    int64_t rc = copy_file_name(space, new_src, new_len, new_name);
+    if (rc < 0) return rc;
+    uint8_t *e = find_entry(name, n);
+    if (!e) return -OSLAB_ENOENT;
+    if (n == new_len && memcmp(name, new_name, (size_t)n) == 0) return 0;
+    if (find_entry(new_name, new_len)) return -OSLAB_EEXIST;
+
+    e[ST_NAME_LEN] = (uint8_t)new_len;
+    memcpy(e + ST_NAME, new_name, (size_t)new_len);
+    memset(e + ST_NAME + new_len, 0, 48 - new_len);
+    return 0;
+}
+
 static int64_t minifs_syscall(struct frame *f)
 {
-    if (!fs.image) return -2;               /* 未挂载先于名称检查 */
-    uint64_t n = f->x[11];
-    /* 名称按字节计数、不含结尾 NUL：空名 -22，超过 48 字节 -36。 */
-    if (n == 0) return -22;
-    if (n > 48) return -36;
-
-    /* 先在栈上复制一份名称再判字符；地址错误（-14/-75）优先保留。 */
-    uint8_t name[48];
+    if (!fs.image) return -OSLAB_ENOENT;
     void *space = task_current_space();
-    int64_t copied = oslab_space_copy_in(space, name, f->x[10], n);
-    if (copied < 0) return copied;
-    if (!name_ok(name, n)) return -22;
+    uint64_t number = f->x[17];
+    /* next 的 a0/a1 是游标和输出地址，其余调用在这里传名字和长度。 */
+    if (number == OSLAB_SYS_FILE_NEXT)
+        return file_next(space, f->x[10], f->x[11]);
 
-    /* 创建用已存在项判重名；删除/读写找不到都为 -2；其余错误由具体操作返回。 */
+    uint8_t name[48];
+    uint64_t n = f->x[11];
+    int64_t rc = copy_file_name(space, f->x[10], n, name);
+    if (rc < 0) return rc;
+    if (number == OSLAB_SYS_FILE_RENAME)
+        return file_rename(space, name, n, f->x[12], f->x[13]);
+
     uint8_t *e = find_entry(name, n);
-    switch (f->x[17]) {
+    switch (number) {
     case OSLAB_SYS_FILE_CREATE:
         return file_create(name, n, e);
     case OSLAB_SYS_FILE_DELETE:
-        if (!e) return -2;
+        if (!e) return -OSLAB_ENOENT;
         file_delete(e);
         return 0;
     case OSLAB_SYS_FILE_READ:
-        return e ? file_read(space, e, f->x[12], f->x[13]) : -2;
+        return e ? file_read(space, e, f->x[12], f->x[13]) : -OSLAB_ENOENT;
     case OSLAB_SYS_FILE_WRITE:
-        return e ? file_write(space, e, f->x[12], f->x[13]) : -2;
+        return e ? file_write(space, e, f->x[12], f->x[13]) : -OSLAB_ENOENT;
+    case OSLAB_SYS_FILE_STAT:
+        return e ? copy_file_info(space, e, f->x[12]) : -OSLAB_ENOENT;
     default:
-        return -38;                         /* 1035–1037 选做调用未实现 */
+        return -OSLAB_ENOSYS;
     }
+}
+
+/* 指导书图 182。链接脚本中 used_end 才是镜像实际末端。 */
+extern uint8_t __ramdisk_start[], __ramdisk_used_end[];
+
+static int32_t mount_course(void)
+{
+    uintptr_t start = (uintptr_t)__ramdisk_start;
+    uintptr_t end = (uintptr_t)__ramdisk_used_end;
+    if (end < start) return -OSLAB_EINVAL;
+    return oslab_minifs_mount(__ramdisk_start, end - start);
+}
+
+static void show_cat(void)
+{
+    const uint8_t *file = NULL;
+    uint64_t bytes = 0;
+    int32_t rc = oslab_minifs_lookup((const uint8_t *)"cat", 3, &file, &bytes);
+    oslab_printf("cat lookup=%d bytes=%u\n", rc, (unsigned)bytes);
+    if (rc == 0 && file && bytes >= 4)
+        oslab_printf("%x %x %x %x\n", (unsigned)file[0], (unsigned)file[1],
+                     (unsigned)file[2], (unsigned)file[3]);
+}
+
+static void demo_minifs(void)
+{
+    int32_t rc = mount_course();
+    oslab_printf("mount=%d\n", rc);
+    if (rc != 0) return;
+    show_cat();
+
+    /* 图 187、189、186 共用一次挂载。先把 notes 改成 hello.txt，
+     * 再让 files 创建 notes，避免两个教学程序重复创建同名文件。 */
+    static const char *const steps[] = {
+        "files-rw", "cat-notes", "stat-notes", "ls", "rename-notes", "ls", "files"
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; ++i) {
+        rc = teaching_run(steps[i]);
+        if (rc != 0) {
+            oslab_printf("%s: %d\n", steps[i], rc);
+            break;
+        }
+    }
+    rc = oslab_minifs_unmount();
+    oslab_printf("unmount=%d\n", rc);
 }
 
 __attribute__((noreturn)) void oslab_main(void)
@@ -252,7 +349,10 @@ __attribute__((noreturn)) void oslab_main(void)
         oslab_printf("map pool failed\n");
     } else {
         timer_start();
-        oslab_judge_lab_9_testcase();              /* 基础 35 项：挂载 26 + 文件操作 9 */
+        demo_minifs();
+        /* 基础入口已经包含挂载组。演示盘卸载后，再由各用例挂载自己的镜像。 */
+        oslab_judge_lab_9_testcase();
+        oslab_judge_lab_9_group_extensions_testcase();
     }
     oslab_uart_flush();
     (void)oslab_sbi_system_reset(0, 0);
