@@ -147,7 +147,7 @@ oslab_task_enter:
     li t0, 0x20
     csrs sstatus, t0                /* SPIE=1：sret 时 SIE=1 */
     mv sp, a1                       /* 用户栈 */
-    mv a0, a3                       /* argc=0 */
+    mv a0, a3                       /* 用户 a0 = argc，a1 指向栈上的 argv */
     addi a1, sp, 8
     .irp n,1,3,4,5,6,7,8,9,12,13,14,15
         mv x\n, zero
